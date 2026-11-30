@@ -39,9 +39,10 @@ package body Viterbi_Trie with SPARK_Mode is
       Nn    : constant Natural := Pieza'Length;
       Menor : constant IEEE_Float_64 := IEEE_Float_64'First;
       Lim   : constant IEEE_Float_64 := 1.0E300;
+      V     : constant Unsigned_64 := Unsigned_64 (Logp'Length);
 
       Nodo, F, A, B, C : Natural;
-      Id               : Unsigned_32;
+      Id, Otro         : Unsigned_32;
       Base, S          : IEEE_Float_64;
    begin
       K := Invalido;
@@ -108,11 +109,10 @@ package body Viterbi_Trie with SPARK_Mode is
               (F <= N and then Cuenta + F <= N
                and then (if Cuenta = 0 then F = N)
                and then
-                 (for all J in 0 .. Cuenta - 1 =>
-                    Unsigned_64 (Salida (J)) < Unsigned_64 (Logp'Length)));
+                 (for all J in 0 .. Cuenta - 1 => Unsigned_64 (Salida (J)) < V));
             Atras := Atras_I (F);
             if Unsigned_64 (Atras) >= Unsigned_64 (F)
-              or else Unsigned_64 (Atras_Id (F)) >= Unsigned_64 (Logp'Length)
+              or else Unsigned_64 (Atras_Id (F)) >= V
             then
                return;
             end if;
@@ -120,22 +120,32 @@ package body Viterbi_Trie with SPARK_Mode is
             Cuenta := Cuenta + 1;
             F := Natural (Atras);
          end loop;
+         --  Los pasos que gnatprove 14 no daba solo: el recorrido termino en
+         --  0, asi que hubo al menos un token y a lo sumo N.
+         pragma Assert (F = 0);
+         pragma Assert (Cuenta in 1 .. N);
 
          --  Al derecho.
          A := 0;
          B := Cuenta;
-         while A + 1 < B loop
+         --  La salida va despues del invariante: asi vale tambien cuando no
+         --  hay ninguna vuelta (un solo token), que gnatprove 14 no veia.
+         loop
             pragma Loop_Invariant
-              (B <= Cuenta and then A < B
+              (Cuenta in 1 .. N and then B <= Cuenta and then A <= B
                and then
-                 (for all J in 0 .. Cuenta - 1 =>
-                    Unsigned_64 (Salida (J)) < Unsigned_64 (Logp'Length)));
+                 (for all J in 0 .. Cuenta - 1 => Unsigned_64 (Salida (J)) < V));
+            exit when A + 1 >= B;
             Id := Salida (A);
-            Salida (A) := Salida (B - 1);
+            Otro := Salida (B - 1);
+            pragma Assert (Unsigned_64 (Id) < V and then Unsigned_64 (Otro) < V);
+            Salida (A) := Otro;
             Salida (B - 1) := Id;
             A := A + 1;
             B := B - 1;
          end loop;
+         pragma Assert
+           (for all J in 0 .. Cuenta - 1 => Unsigned_64 (Salida (J)) < V);
          K := Unsigned_64 (Cuenta);
       end;
    end Viterbi;
@@ -173,6 +183,20 @@ package body Viterbi_Trie with SPARK_Mode is
          Atras_Id => Atras_Id (0 .. Natural (N)),
          Salida   => Salida (0 .. Natural (N) - 1),
          K        => K);
+      --  Lo que dice Viterbi sobre los cortes, dicho sobre los arreglos
+      --  enteros: los mismos elementos, y Logp cortado tiene Piezas.
+      if K /= Invalido then
+         pragma Assert (K in 1 .. N);
+         pragma Assert
+           (for all J in 0 .. Natural (K) - 1 =>
+              Unsigned_64 (Salida (0 .. Natural (N) - 1) (J))
+              < Unsigned_64 (Logp (0 .. Natural (Piezas) - 1)'Length));
+         pragma Assert
+           (Unsigned_64 (Logp (0 .. Natural (Piezas) - 1)'Length) = Piezas);
+         pragma Assert
+           (for all J in 0 .. Natural (K) - 1 =>
+              Unsigned_64 (Salida (J)) < Piezas);
+      end if;
    end Segmentar;
 
 end Viterbi_Trie;

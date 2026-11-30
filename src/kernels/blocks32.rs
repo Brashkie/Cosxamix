@@ -167,6 +167,11 @@ pub fn elegida() -> Copia {
 }
 
 /// El kernel de una copia que no está en Rust, si es de esas.
+// En ARM sin `zig` no queda ninguna copia de afuera, y `formato` no se usa.
+#[cfg_attr(
+    not(any(target_arch = "x86_64", feature = "zig")),
+    allow(unused_variables)
+)]
 fn kernel_de(formato: Formato, copia: Copia) -> Option<Kernel> {
     let q5 = formato == Formato::Q5_0;
     match copia {

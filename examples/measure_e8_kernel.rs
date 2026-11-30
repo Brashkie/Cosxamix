@@ -30,6 +30,9 @@
 //!
 //!     cargo run --release --example measure_e8_kernel
 
+// Los kernels que mide son de AVX2: en otra arquitectura no hay nada que medir.
+#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code, unused_imports))]
+
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -257,6 +260,12 @@ fn fila_tabla_ref(t: &[[i8; 8]], idx: &[u16], esc: &[f32], x: &[f32]) -> f32 {
     total
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+fn main() {
+    eprintln!("measure_e8_kernel mide kernels de AVX2: solo corre en x86-64");
+}
+
+#[cfg(target_arch = "x86_64")]
 fn main() -> Result<(), String> {
     #[allow(non_snake_case)]
     let N = filas();

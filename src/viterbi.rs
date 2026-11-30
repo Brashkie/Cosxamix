@@ -208,8 +208,8 @@ unsafe extern "C" fn viterbi_ada(
     unsafe {
         let t = &*t;
         cosxamix_viterbi_ada(
-            t.raiz, t.pieza, t.desde, t.hbyte, t.hnodo, t.logp, t.nodos, t.hijos, t.piezas,
-            p, n as u64, mejor, atras_i, atras_id, salida, &mut k,
+            t.raiz, t.pieza, t.desde, t.hbyte, t.hnodo, t.logp, t.nodos, t.hijos, t.piezas, p,
+            n as u64, mejor, atras_i, atras_id, salida, &mut k,
         );
     }
     usize::try_from(k).unwrap_or(usize::MAX)
@@ -427,9 +427,18 @@ mod tests {
             Box::new(|t| {
                 let n = t.desde.len();
                 t.desde[n - 1] = u32::MAX;
-                t.desde.iter_mut().skip(1).for_each(|x| *x = x.saturating_mul(1000));
+                t.desde
+                    .iter_mut()
+                    .skip(1)
+                    .for_each(|x| *x = x.saturating_mul(1000));
             }),
-            Box::new(|t| t.pieza.iter_mut().for_each(|x| if *x != NADA { *x += 1_000_000 })),
+            Box::new(|t| {
+                t.pieza.iter_mut().for_each(|x| {
+                    if *x != NADA {
+                        *x += 1_000_000
+                    }
+                })
+            }),
             Box::new(|t| t.raiz.iter_mut().for_each(|x| *x = 99_999_999)),
         ];
         for (i, f) in romper.iter().enumerate() {

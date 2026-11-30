@@ -3822,7 +3822,7 @@ el trie lo armó `Trie::nuevo`: un índice roto en `hnodo` o `desde` las hace
 leer fuera. Esta recibe el largo de cada arreglo (van al final de `TrieC`,
 donde C y Zig no miran), corta cada uno a su largo real y comprueba cada
 índice que sale de los datos antes de usarlo. GNATprove demuestra, con
-`--level=4` y las 224 comprobaciones del proyecto:
+`--level=4` y las 244 comprobaciones del proyecto, con gnatprove 14, 15 y 16:
 
 - que ninguna lectura ni escritura cae fuera de su arreglo, ninguna cuenta
   de enteros se desborda y ninguna suma de f64 da infinito, **sea cual sea
@@ -3838,8 +3838,14 @@ que queda fuera de la prueba es la frontera: que los punteros apunten a
 arreglos de esos largos, y eso lo da Rust, que los arma de sus `Vec`. Como
 SPARK no admite infinitos, "no alcanzada" es el f64 más negativo y no −inf,
 y una posición con puntaje fuera de ±1e300 se salta; los tokens son los
-mismos (el test de las copias la incluye). Se demostró en el primer intento
-(2 min 15 s), y las comprobaciones **no cuestan nada**: 11,0-11,5 ms en la
+mismos (el test de las copias la incluye). Con gnatprove 16 se demostró en
+el primer intento; el CI, que en Linux toma una versión más vieja, encontró
+que con la 14 no cerraban las dos postcondiciones: hizo falta afirmar que el
+recorrido hacia atrás termina en 0, poner la salida del bucle que da vuelta
+los tokens después de su invariante (con un solo token no daba ninguna vuelta
+y el invariante no valía) y pasar del corte al arreglo entero en un paso
+explícito. Ahora se prueba con las tres versiones antes de subir. Las
+comprobaciones **no cuestan nada**: 11,0-11,5 ms en la
 misma corrida en que Rust y C dieron 11,3-11,5. Con 21-34% de CPU ocupada
 por el navegador; las cifras sirven para comparar entre sí.
 

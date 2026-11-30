@@ -279,7 +279,11 @@ jobs:
   # -- Ada/SPARK: demostrar y enlazar --------------------------------------
   #
   # GNATprove demuestra `ada/src/gguf_bounds` (los limites de cada tensor de
-  # un GGUF: sin desbordes, y la regla exacta) y despues los tests corren con
+  # un GGUF: sin desbordes, y la regla exacta) y `ada/src/viterbi_trie` (el
+  # Viterbi del unigram: ningun acceso fuera de los arreglos aunque el trie
+  # este roto). Alire elige el gnatprove: en Linux suele ser uno mas viejo
+  # que el local, asi que antes de subir se demuestra con 14, 15 y 16. Despues
+  # los tests corren con
   # la feature `ada`, que enlaza el objeto de SPARK y lo compara con la misma
   # regla escrita en Rust. `alr exec` deja el gcc de GNAT en el PATH, que es
   # el que usa build.rs.
