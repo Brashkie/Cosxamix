@@ -308,9 +308,17 @@ fn compilar_c() {
             "kernels/classify_avx2.c",
             "kernels/q2k_avx2.c",
             "kernels/q5k_avx2.c",
+            "kernels/blocks32_avx2.c",
+            "kernels/viterbi.c",
+            "kernels/entropy.c",
             "kernels/tile_groups_avx2.c",
         ],
-        Ok("aarch64") => &["kernels/neon_dotprod.c", "kernels/q2k_neon.c"],
+        Ok("aarch64") => &[
+            "kernels/neon_dotprod.c",
+            "kernels/q2k_neon.c",
+            "kernels/viterbi.c",
+            "kernels/entropy.c",
+        ],
         _ => return,
     };
     let salida = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
@@ -433,25 +441,31 @@ fn compilar_fortran() {
     }
 
     let salida = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
-    let objeto = salida.join("sgemm_micro_f90.o");
-    let estado = comando(&gfortran)
-        .args([
-            "-c",
-            "-O3",
-            "-fno-backtrace",
-            "-fno-stack-protector",
-            "-fPIC",
-        ])
-        .args(marcha)
-        .arg("-J")
-        .arg(&salida)
-        .arg("kernels/sgemm_micro.f90")
-        .arg("-o")
-        .arg(&objeto)
-        .status();
-    match estado {
-        Ok(s) if s.success() => {}
-        otro => panic!("gfortran no compiló kernels/sgemm_micro.f90: {otro:?}"),
+    // La GEMM y los kernels de Q5_0 y Q8_0 (kernels/blocks32.f90).
+    let mut objetos = Vec::new();
+    for fuente in ["sgemm_micro", "blocks32", "entropy"] {
+        println!("cargo:rerun-if-changed=kernels/{fuente}.f90");
+        let objeto = salida.join(format!("{fuente}_f90.o"));
+        let estado = comando(&gfortran)
+            .args([
+                "-c",
+                "-O3",
+                "-fno-backtrace",
+                "-fno-stack-protector",
+                "-fPIC",
+            ])
+            .args(marcha)
+            .arg("-J")
+            .arg(&salida)
+            .arg(format!("kernels/{fuente}.f90"))
+            .arg("-o")
+            .arg(&objeto)
+            .status();
+        match estado {
+            Ok(s) if s.success() => {}
+            otro => panic!("gfortran no compiló kernels/{fuente}.f90: {otro:?}"),
+        }
+        objetos.push(objeto);
     }
 
     // El `ar` de la misma instalación, si está al lado del compilador.
@@ -468,7 +482,7 @@ fn compilar_fortran() {
         "libcosxamix_fortran.a"
     });
     let _ = std::fs::remove_file(&lib);
-    match comando(&ar).arg("rcs").arg(&lib).arg(&objeto).status() {
+    match comando(&ar).arg("rcs").arg(&lib).args(&objetos).status() {
         Ok(s) if s.success() => {}
         otro => panic!("`{ar}` no armó la librería de Fortran: {otro:?}"),
     }
@@ -541,7 +555,7 @@ fn compilar_ada() {
     let salida = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     let mut objetos = Vec::new();
     // Las unidades de `ada/src/`; una nueva se agrega acá.
-    const UNIDADES: &[&str] = &["gguf_bounds"];
+    const UNIDADES: &[&str] = &["gguf_bounds", "viterbi_trie"];
     for unidad in UNIDADES {
         let objeto = salida.join(format!("{unidad}.o"));
         let estado = comando(&gcc)

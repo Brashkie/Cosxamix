@@ -1023,3 +1023,386 @@ pub unsafe fn tesela_u8_avx2<const R: usize, const C: usize>(
     }
     salida
 }
+
+/// [`super::scalar::dot_q5_0_i8`] en AVX2 (DECISIONES §49).
+///
+/// Por bloque de 32: los 16 bytes de nibbles a un registro —los bajos en la
+/// mitad baja, los altos en la alta, que es el orden de los valores—, los 32
+/// bits de `qh` repartidos a un byte por valor (cada carril de 128 toma dos
+/// bytes de `qh` con `vpshufb`, una máscara `1, 2, 4… 128` y una comparación),
+/// y `vpmaddubsw` sobre `u` de 0 a 31 sin signo. El −16 sale afuera con la
+/// suma de la entrada. No satura: 31 · 127 · 2 = 7.874.
+///
+/// # Safety
+///
+/// Pide AVX2, FMA y F16C. El que llama lo garantiza.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_q5_0_i8_avx2(bloques: &[u8], xq: &[i8], xe: &[f32], xs: &[f32]) -> f32 {
+    let unos = _mm256_set1_epi16(1);
+    let nibble = _mm_set1_epi8(0x0F);
+    let dieciseis = _mm256_set1_epi8(16);
+    // El byte `i` del registro toma el byte `i / 8` de `qh`: 0 y 1 en el
+    // carril bajo, 2 y 3 en el alto.
+    let reparto = _mm256_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, //
+        2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+    );
+    let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+    let mut acc = _mm256_setzero_ps();
+    let mut corr = 0f32;
+    let p = bloques.as_ptr();
+    for b in 0..xq.len() / 32 {
+        let o = b * 22;
+        let e = f16_en(bloques.as_ptr().add(o)) * *xe.get_unchecked(b);
+        let qh = (p.add(o + 2) as *const u32).read_unaligned();
+        let qs = _mm_loadu_si128(p.add(o + 6) as *const __m128i);
+        let bajos = _mm_and_si128(qs, nibble);
+        let altos = _mm_and_si128(_mm_srli_epi16(qs, 4), nibble);
+        let v = _mm256_set_m128i(altos, bajos);
+        let h = _mm256_shuffle_epi8(_mm256_set1_epi32(qh as i32), reparto);
+        let h = _mm256_and_si256(
+            _mm256_cmpeq_epi8(_mm256_and_si256(h, bits), bits),
+            dieciseis,
+        );
+        let u = _mm256_or_si256(v, h);
+        let x = _mm256_loadu_si256(xq.as_ptr().add(b * 32) as *const __m256i);
+        let s = _mm256_madd_epi16(_mm256_maddubs_epi16(u, x), unos);
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_set1_ps(e), acc);
+        corr += e * *xs.get_unchecked(b);
+    }
+    reducir_f32(acc) - 16.0 * corr
+}
+
+/// [`super::scalar::dot_q8_0_i8`] en AVX2: por bloque de 32, `vpmaddubsw`
+/// sobre `|w|` y la entrada con el signo de `w` pasado (`vpsignb`).
+///
+/// # Safety
+///
+/// Pide AVX2, FMA y F16C. El que llama lo garantiza.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_q8_0_i8_avx2(bloques: &[u8], xq: &[i8], xe: &[f32], _xs: &[f32]) -> f32 {
+    let unos = _mm256_set1_epi16(1);
+    let mut acc = _mm256_setzero_ps();
+    let p = bloques.as_ptr();
+    for b in 0..xq.len() / 32 {
+        let o = b * 34;
+        let e = f16_en(bloques.as_ptr().add(o)) * *xe.get_unchecked(b);
+        let w = _mm256_loadu_si256(p.add(o + 2) as *const __m256i);
+        let x = _mm256_loadu_si256(xq.as_ptr().add(b * 32) as *const __m256i);
+        let s = _mm256_madd_epi16(
+            _mm256_maddubs_epi16(_mm256_sign_epi8(w, w), _mm256_sign_epi8(x, w)),
+            unos,
+        );
+        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_set1_ps(e), acc);
+    }
+    reducir_f32(acc)
+}
+
+// ─── Varias filas de entrada por fila de pesos (DECISIONES §50) ─────────────
+//
+// Verificar un borrador multiplica 2 a 4 filas de entrada por cada matriz, y
+// el fusionado de una fila desempaquetaba los pesos **una vez por fila de
+// entrada**: con 2 filas, el doble de desempaquetado para los mismos bytes
+// leídos. Estos desempaquetan cada grupo de 32 una vez y lo multiplican
+// contra las `M` entradas, sumando en el mismo orden que el de una fila:
+// dan lo mismo **bit a bit**. Con un acumulador por fila el orden cambiaba,
+// los logits se movían en la sexta cifra, y donde dos tokens casi empatan la
+// especulativa elegía otro que el voraz (27 de 36 respuestas, DECISIONES §50).
+
+/// [`dot_q3k_i8_avx2`] contra `M` entradas a la vez.
+///
+/// # Safety
+///
+/// Pide AVX2, FMA y F16C; los largos, como en el de una fila.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_q3k_i8_avx2_m<const M: usize>(
+    bloques: &[u8],
+    xq: [&[i8]; M],
+    xe: [&[f32]; M],
+    xs: [&[f32]; M],
+) -> [f32; M] {
+    let unos = _mm256_set1_epi16(1);
+    let dos_bits = _mm256_set1_epi8(0x03);
+    let cuatro = _mm256_set1_epi8(4);
+    let nibble = _mm_set1_epi8(0x0F);
+    let tres = _mm_set1_epi8(3);
+    let treinta_y_dos = _mm_set1_epi8(32);
+    let corrimientos = _mm_setr_epi32(0, 2, 4, 6);
+    let r = [
+        _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1),
+        _mm256_setr_epi32(2, 2, 2, 2, 3, 3, 3, 3),
+        _mm256_setr_epi32(4, 4, 4, 4, 5, 5, 5, 5),
+        _mm256_setr_epi32(6, 6, 6, 6, 7, 7, 7, 7),
+    ];
+    // Dos acumuladores alternados por grupo, como el de una fila: el mismo
+    // orden de sumas da el mismo resultado bit a bit, y la especulativa
+    // necesita que verificar dé lo mismo que generar de a uno.
+    let mut acc = [[_mm256_setzero_ps(); 2]; M];
+    let mut correccion = [_mm256_setzero_ps(); M];
+
+    for bl in 0..xq[0].len() / 256 {
+        let b = bloques.as_ptr().add(bl * 110);
+        let base = bl * 256;
+        let lo8 = _mm_loadl_epi64(b.add(96) as *const __m128i);
+        let bajos = _mm_unpacklo_epi64(
+            _mm_and_si128(lo8, nibble),
+            _mm_and_si128(_mm_srli_epi16(lo8, 4), nibble),
+        );
+        let t = (b.add(104) as *const i32).read_unaligned();
+        let altos = _mm_and_si128(_mm_srlv_epi32(_mm_set1_epi32(t), corrimientos), tres);
+        let esc8 = _mm_sub_epi8(_mm_or_si128(bajos, _mm_slli_epi16(altos, 4)), treinta_y_dos);
+        let h = (b.add(108) as *const u16).read_unaligned();
+        let d = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_cvtsi32_si128(h as i32)));
+        let de0 = _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(esc8)));
+        let de1 = _mm256_mul_ps(
+            d,
+            _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(esc8, 8))),
+        );
+        let mut v = [[_mm256_setzero_ps(); 2]; M];
+        for f in 0..M {
+            let xe_p = xe[f].as_ptr().add(bl * 16);
+            let xs_p = xs[f].as_ptr().add(bl * 16);
+            v[f][0] = _mm256_mul_ps(de0, _mm256_loadu_ps(xe_p));
+            v[f][1] = _mm256_mul_ps(de1, _mm256_loadu_ps(xe_p.add(8)));
+            correccion[f] = _mm256_fmadd_ps(v[f][0], _mm256_loadu_ps(xs_p), correccion[f]);
+            correccion[f] = _mm256_fmadd_ps(v[f][1], _mm256_loadu_ps(xs_p.add(8)), correccion[f]);
+        }
+
+        let hm = _mm256_loadu_si256(b as *const __m256i);
+        let qs0 = _mm256_loadu_si256(b.add(32) as *const __m256i);
+        let qs1 = _mm256_loadu_si256(b.add(64) as *const __m256i);
+        macro_rules! grupo {
+            ($g:literal, $qs:ident, $lo:literal, $alto:expr) => {{
+                let bajos = _mm256_and_si256(_mm256_srli_epi16($qs, $lo), dos_bits);
+                let q = _mm256_or_si256(bajos, _mm256_and_si256($alto, cuatro));
+                for f in 0..M {
+                    let x =
+                        _mm256_loadu_si256(xq[f].as_ptr().add(base + $g * 32) as *const __m256i);
+                    let p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(q, x), unos);
+                    let escala = _mm256_permutevar8x32_ps(v[f][$g / 4], r[$g % 4]);
+                    acc[f][$g % 2] =
+                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), escala, acc[f][$g % 2]);
+                }
+            }};
+        }
+        grupo!(0, qs0, 0, _mm256_slli_epi16(hm, 2));
+        grupo!(1, qs0, 2, _mm256_slli_epi16(hm, 1));
+        grupo!(2, qs0, 4, hm);
+        grupo!(3, qs0, 6, _mm256_srli_epi16(hm, 1));
+        grupo!(4, qs1, 0, _mm256_srli_epi16(hm, 2));
+        grupo!(5, qs1, 2, _mm256_srli_epi16(hm, 3));
+        grupo!(6, qs1, 4, _mm256_srli_epi16(hm, 4));
+        grupo!(7, qs1, 6, _mm256_srli_epi16(hm, 5));
+    }
+    let mut out = [0f32; M];
+    for f in 0..M {
+        out[f] =
+            reducir_f32(_mm256_add_ps(acc[f][0], acc[f][1])) - 4.0 * reducir_f32(correccion[f]);
+    }
+    out
+}
+
+/// [`dot_q6k_i8_avx2`] contra `M` entradas a la vez.
+///
+/// # Safety
+///
+/// Pide AVX2, FMA y F16C; los largos, como en el de una fila.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_q6k_i8_avx2_m<const M: usize>(
+    bloques: &[u8],
+    xq: [&[i8]; M],
+    xe: [&[f32]; M],
+    xs: [&[f32]; M],
+) -> [f32; M] {
+    let unos = _mm256_set1_epi16(1);
+    let nibble = _mm256_set1_epi8(0x0F);
+    let altos = _mm256_set1_epi8(0x30);
+    let r = [
+        _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1),
+        _mm256_setr_epi32(2, 2, 2, 2, 3, 3, 3, 3),
+        _mm256_setr_epi32(4, 4, 4, 4, 5, 5, 5, 5),
+        _mm256_setr_epi32(6, 6, 6, 6, 7, 7, 7, 7),
+    ];
+    // Dos acumuladores alternados por grupo, como el de una fila: el mismo
+    // orden de sumas da el mismo resultado bit a bit, y la especulativa
+    // necesita que verificar dé lo mismo que generar de a uno.
+    let mut acc = [[_mm256_setzero_ps(); 2]; M];
+    let mut correccion = [_mm256_setzero_ps(); M];
+
+    for bl in 0..xq[0].len() / 256 {
+        let b = bloques.as_ptr().add(bl * 210);
+        let base = bl * 256;
+        let esc8 = _mm_loadu_si128(b.add(192) as *const __m128i);
+        let h = (b.add(208) as *const u16).read_unaligned();
+        let d = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_cvtsi32_si128(h as i32)));
+        let de0 = _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(esc8)));
+        let de1 = _mm256_mul_ps(
+            d,
+            _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(esc8, 8))),
+        );
+        let mut v = [[_mm256_setzero_ps(); 2]; M];
+        for f in 0..M {
+            let xe_p = xe[f].as_ptr().add(bl * 16);
+            let xs_p = xs[f].as_ptr().add(bl * 16);
+            v[f][0] = _mm256_mul_ps(de0, _mm256_loadu_ps(xe_p));
+            v[f][1] = _mm256_mul_ps(de1, _mm256_loadu_ps(xe_p.add(8)));
+            correccion[f] = _mm256_fmadd_ps(v[f][0], _mm256_loadu_ps(xs_p), correccion[f]);
+            correccion[f] = _mm256_fmadd_ps(v[f][1], _mm256_loadu_ps(xs_p.add(8)), correccion[f]);
+        }
+        macro_rules! grupo {
+            ($g:literal, $bajos:expr, $alto:expr) => {{
+                let q = _mm256_or_si256(
+                    _mm256_and_si256($bajos, nibble),
+                    _mm256_and_si256($alto, altos),
+                );
+                for f in 0..M {
+                    let x =
+                        _mm256_loadu_si256(xq[f].as_ptr().add(base + $g * 32) as *const __m256i);
+                    let p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(q, x), unos);
+                    let escala = _mm256_permutevar8x32_ps(v[f][$g / 4], r[$g % 4]);
+                    acc[f][$g % 2] =
+                        _mm256_fmadd_ps(_mm256_cvtepi32_ps(p32), escala, acc[f][$g % 2]);
+                }
+            }};
+        }
+        let ql0 = _mm256_loadu_si256(b as *const __m256i);
+        let ql1 = _mm256_loadu_si256(b.add(32) as *const __m256i);
+        let qh = _mm256_loadu_si256(b.add(128) as *const __m256i);
+        grupo!(0, ql0, _mm256_slli_epi16(qh, 4));
+        grupo!(1, ql1, _mm256_slli_epi16(qh, 2));
+        grupo!(2, _mm256_srli_epi16(ql0, 4), qh);
+        grupo!(3, _mm256_srli_epi16(ql1, 4), _mm256_srli_epi16(qh, 2));
+        let ql0 = _mm256_loadu_si256(b.add(64) as *const __m256i);
+        let ql1 = _mm256_loadu_si256(b.add(96) as *const __m256i);
+        let qh = _mm256_loadu_si256(b.add(160) as *const __m256i);
+        grupo!(4, ql0, _mm256_slli_epi16(qh, 4));
+        grupo!(5, ql1, _mm256_slli_epi16(qh, 2));
+        grupo!(6, _mm256_srli_epi16(ql0, 4), qh);
+        grupo!(7, _mm256_srli_epi16(ql1, 4), _mm256_srli_epi16(qh, 2));
+    }
+    let mut out = [0f32; M];
+    for f in 0..M {
+        out[f] =
+            reducir_f32(_mm256_add_ps(acc[f][0], acc[f][1])) - 32.0 * reducir_f32(correccion[f]);
+    }
+    out
+}
+
+/// [`dot_q5_0_i8_avx2`] contra `M` entradas a la vez.
+///
+/// # Safety
+///
+/// Pide AVX2, FMA y F16C; los largos, como en el de una fila.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_q5_0_i8_avx2_m<const M: usize>(
+    bloques: &[u8],
+    xq: [&[i8]; M],
+    xe: [&[f32]; M],
+    xs: [&[f32]; M],
+) -> [f32; M] {
+    let unos = _mm256_set1_epi16(1);
+    let nibble = _mm_set1_epi8(0x0F);
+    let dieciseis = _mm256_set1_epi8(16);
+    let reparto = _mm256_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, //
+        2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+    );
+    let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+    let mut acc = [_mm256_setzero_ps(); M];
+    let mut corr = [0f32; M];
+    let p = bloques.as_ptr();
+    for b in 0..xq[0].len() / 32 {
+        let o = b * 22;
+        let d = f16_en(bloques.as_ptr().add(o));
+        let qh = (p.add(o + 2) as *const u32).read_unaligned();
+        let qs = _mm_loadu_si128(p.add(o + 6) as *const __m128i);
+        let v = _mm256_set_m128i(
+            _mm_and_si128(_mm_srli_epi16(qs, 4), nibble),
+            _mm_and_si128(qs, nibble),
+        );
+        let h = _mm256_shuffle_epi8(_mm256_set1_epi32(qh as i32), reparto);
+        let h = _mm256_and_si256(
+            _mm256_cmpeq_epi8(_mm256_and_si256(h, bits), bits),
+            dieciseis,
+        );
+        let u = _mm256_or_si256(v, h);
+        for f in 0..M {
+            let e = d * *xe[f].get_unchecked(b);
+            let x = _mm256_loadu_si256(xq[f].as_ptr().add(b * 32) as *const __m256i);
+            let s = _mm256_madd_epi16(_mm256_maddubs_epi16(u, x), unos);
+            acc[f] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_set1_ps(e), acc[f]);
+            corr[f] += e * *xs[f].get_unchecked(b);
+        }
+    }
+    let mut out = [0f32; M];
+    for f in 0..M {
+        out[f] = reducir_f32(acc[f]) - 16.0 * corr[f];
+    }
+    out
+}
+
+/// [`dot_q8_0_i8_avx2`] contra `M` entradas a la vez.
+///
+/// # Safety
+///
+/// Pide AVX2, FMA y F16C; los largos, como en el de una fila.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dot_q8_0_i8_avx2_m<const M: usize>(
+    bloques: &[u8],
+    xq: [&[i8]; M],
+    xe: [&[f32]; M],
+    _xs: [&[f32]; M],
+) -> [f32; M] {
+    let unos = _mm256_set1_epi16(1);
+    let mut acc = [_mm256_setzero_ps(); M];
+    let p = bloques.as_ptr();
+    for b in 0..xq[0].len() / 32 {
+        let o = b * 34;
+        let d = f16_en(bloques.as_ptr().add(o));
+        let w = _mm256_loadu_si256(p.add(o + 2) as *const __m256i);
+        let aw = _mm256_sign_epi8(w, w);
+        for f in 0..M {
+            let e = d * *xe[f].get_unchecked(b);
+            let x = _mm256_loadu_si256(xq[f].as_ptr().add(b * 32) as *const __m256i);
+            let s = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(x, w)), unos);
+            acc[f] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_set1_ps(e), acc[f]);
+        }
+    }
+    let mut out = [0f32; M];
+    for f in 0..M {
+        out[f] = reducir_f32(acc[f]);
+    }
+    out
+}
+
+/// Un f16 de la memoria a f32 con `vcvtph2ps` (DECISIONES §53). `leer_f16`
+/// lo hace por software, con ramas, y llamado una vez por bloque de 32 en
+/// los kernels de Q5_0 y Q8_0 y en la atención con el caché en Q8_0 era lo
+/// que la dejaba un 5% más lenta que en f16.
+///
+/// Con un `asm!` de dos instrucciones y no con intrínsecos (DECISIONES §56).
+/// Con `_mm_cvtsi32_si128`, `_mm_set1_epi16` o insertando sobre un vector en
+/// cero, LLVM ve que `vcvtph2ps` solo usa el carril 0 y carga el f16 con
+/// `vpinsrw` sobre un registro cualquiera: en los bucles de Q5_0 y Q8_0
+/// eligió el acumulador, y como `vpinsrw` mezcla con lo que había, la escala
+/// de cada bloque esperaba a la FMA del anterior. Lo encontró la copia en C,
+/// que con el mismo algoritmo iba casi al doble. `vmovd` escribe el registro
+/// entero y no depende de nada.
+///
+/// # Safety
+///
+/// Pide F16C, y dos bytes legibles en `p`.
+#[target_feature(enable = "f16c")]
+#[inline]
+pub(crate) unsafe fn f16_en(p: *const u8) -> f32 {
+    let h = u32::from((p as *const u16).read_unaligned());
+    let r: __m128;
+    std::arch::asm!(
+        "vmovd {r}, {h:e}",
+        "vcvtph2ps {r}, {r}",
+        h = in(reg) h,
+        r = out(xmm_reg) r,
+        options(pure, nomem, nostack, preserves_flags),
+    );
+    _mm_cvtss_f32(r)
+}

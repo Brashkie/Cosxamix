@@ -442,15 +442,13 @@ pub fn matmul_i8_fusionado(
     // Los dos formatos con kernel fusionado, con su sub-bloque y sus bytes
     // por cada 256 valores. Cualquier otro cae al camino general, que los
     // cubre todos.
-    let (sub, bytes_bloque) = match tipo {
-        TipoGgml::Q4K => (32usize, 144usize),
-        TipoGgml::Q5K => (32, 176),
-        TipoGgml::Q3K => (16, 110),
-        TipoGgml::Q6K => (16, 210),
-        TipoGgml::Q2K => (16, 84),
+    let sub = match tipo {
+        TipoGgml::Q4K | TipoGgml::Q5K | TipoGgml::Q5_0 | TipoGgml::Q8_0 => 32usize,
+        TipoGgml::Q3K | TipoGgml::Q6K | TipoGgml::Q2K => 16,
         _ => return matmul_i8_directo((m, k, n), lhs, pesos, tipo, dst),
     };
-    if !k.is_multiple_of(256) {
+    // Los k-quants van de a 256; Q5_0 y Q8_0, de a 32.
+    if !k.is_multiple_of(tipo.valores_por_bloque()) || !k.is_multiple_of(sub) {
         return matmul_i8_directo((m, k, n), lhs, pesos, tipo, dst);
     }
     if lhs.len() != m * k {
@@ -459,7 +457,7 @@ pub fn matmul_i8_fusionado(
     if dst.len() != m * n {
         return Err(format!("dst mide {} y deberia medir {m}*{n}", dst.len()));
     }
-    let bytes_fila = k / 256 * bytes_bloque;
+    let bytes_fila = k / tipo.valores_por_bloque() * tipo.bytes_por_bloque();
     if pesos.len() < n * bytes_fila {
         return Err("faltan bytes de pesos".into());
     }
@@ -483,6 +481,10 @@ pub fn matmul_i8_fusionado(
     }
 
     let mut salida_t = vec![0f32; n * m];
+    // Las entradas por fila, para el kernel de varias filas.
+    let xqs: Vec<&[i8]> = lhs_q.chunks(k).collect();
+    let xes: Vec<&[f32]> = lhs_esc.chunks(n_bloques).collect();
+    let xss: Vec<&[f32]> = lhs_suma.chunks(n_bloques).collect();
 
     salida_t
         .par_chunks_mut(m * COLUMNAS_MINIMAS)
@@ -498,6 +500,9 @@ pub fn matmul_i8_fusionado(
                     let otra = desde + adelante * bytes_fila;
                     precargar(&pesos[otra..otra + bytes_fila]);
                 }
+                if m > 1 && crate::kernels::dot_varias_i8(tipo, fila, &xqs, &xes, &xss, salida) {
+                    continue;
+                }
                 for (f, s) in salida.iter_mut().enumerate() {
                     let xq = &lhs_q[f * k..(f + 1) * k];
                     let xe = &lhs_esc[f * n_bloques..(f + 1) * n_bloques];
@@ -507,6 +512,8 @@ pub fn matmul_i8_fusionado(
                         TipoGgml::Q5K => crate::kernels::dot_q5k_i8(fila, xq, xe, xs),
                         TipoGgml::Q6K => crate::kernels::dot_q6k_i8(fila, xq, xe, xs),
                         TipoGgml::Q2K => crate::kernels::q2k::dot(fila, xq, xe, xs),
+                        TipoGgml::Q5_0 => crate::kernels::dot_q5_0_i8(fila, xq, xe, xs),
+                        TipoGgml::Q8_0 => crate::kernels::dot_q8_0_i8(fila, xq, xe, xs),
                         _ => crate::kernels::dot_q3k_i8(fila, xq, xe, xs),
                     };
                 }
@@ -1039,6 +1046,15 @@ fn hay_fusionado(tipo: TipoGgml, k: usize) -> bool {
     let q5k = *Q5K_FUSIONADO.get_or_init(|| {
         crate::kernels::usar_avx2() && std::env::var_os("COSXAMIX_SIN_Q5K_FUSIONADO").is_none()
     });
+    // `COSXAMIX_SIN_Q50_FUSIONADO`, lo mismo con Q5_0 y Q8_0, que van de a
+    // bloques de 32 y no de 256 (DECISIONES §49).
+    static Q50_FUSIONADO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let q50 = *Q50_FUSIONADO.get_or_init(|| {
+        crate::kernels::usar_avx2() && std::env::var_os("COSXAMIX_SIN_Q50_FUSIONADO").is_none()
+    });
+    if matches!(tipo, TipoGgml::Q5_0 | TipoGgml::Q8_0) {
+        return q50 && k.is_multiple_of(32);
+    }
     (matches!(tipo, TipoGgml::Q4K | TipoGgml::Q3K)
         || (tipo == TipoGgml::Q6K && q6k)
         || (tipo == TipoGgml::Q5K && q5k)
@@ -1161,6 +1177,12 @@ pub fn matmul_varias_una_fila(
                         crate::kernels::dot_q6k_i8(fila(j), &e.q, &e.escalas, &e.sumas)
                     }
                     TipoGgml::Q2K => crate::kernels::q2k::dot(fila(j), &e.q, &e.escalas, &e.sumas),
+                    TipoGgml::Q5_0 => {
+                        crate::kernels::dot_q5_0_i8(fila(j), &e.q, &e.escalas, &e.sumas)
+                    }
+                    TipoGgml::Q8_0 => {
+                        crate::kernels::dot_q8_0_i8(fila(j), &e.q, &e.escalas, &e.sumas)
+                    }
                     _ => crate::kernels::dot_q3k_i8(fila(j), &e.q, &e.escalas, &e.sumas),
                 };
             }
@@ -1269,8 +1291,23 @@ pub fn matmul_auto(
     let fusionable = hay_fusionado(tipo, k);
 
     // En Q4_K el fusionado gana en todo el rango medido, de 1 a 32 filas. En
-    // Q3_K gana hasta 4 y pierde desde 8.
-    let tope_fusion = if tipo == TipoGgml::Q4K { usize::MAX } else { 4 };
+    // Q3_K, con el kernel de una fila, ganaba hasta 4 y perdía desde 8.
+    // Con el kernel de varias filas (Q3_K, Q6_K, Q5_0 y Q8_0, DECISIONES §50)
+    // el fusionado desempaqueta una vez por grupo de 4 entradas y gana hasta
+    // 8 filas por lo menos: verificar 8 posiciones del 3B pasó de 324 a
+    // 208 ms. `COSXAMIX_TOPE_FUSION` lo cambia, para medir.
+    static TOPE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let tope_varias = *TOPE.get_or_init(|| {
+        std::env::var("COSXAMIX_TOPE_FUSION")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8)
+    });
+    let tope_fusion = match tipo {
+        TipoGgml::Q4K => usize::MAX,
+        TipoGgml::Q3K | TipoGgml::Q6K | TipoGgml::Q5_0 | TipoGgml::Q8_0 => tope_varias,
+        _ => 4,
+    };
 
     if fusionable && m <= tope_fusion {
         return matmul_i8_fusionado((m, k, n), lhs, pesos, tipo, dst);
@@ -1483,9 +1520,58 @@ pub fn atencion_f16(
     atencion_con(q, k, v, dims, salida)
 }
 
+/// [`atencion`] con el caché **en Q8_0** (DECISIONES §53): cada fila de una
+/// cabeza son `dim_cabeza / 32` bloques de 34 bytes, y se leen a registros
+/// sin pasar a f32. Es la del decode con el caché en Q8_0.
+pub fn atencion_q8(
+    q: &[f32],
+    k: &[u8],
+    v: &[u8],
+    dims: (usize, usize, usize, usize, usize),
+    salida: &mut [f32],
+) -> Result<(), String> {
+    if !dims.4.is_multiple_of(32) {
+        return Err(format!("cabezas de {}: Q8_0 pide múltiplos de 32", dims.4));
+    }
+    atencion_con(q, k, v, dims, salida)
+}
+
+/// Una capa del caché, en el formato en que esté.
+#[derive(Clone, Copy)]
+pub enum CapaKv<'a> {
+    F16(&'a [u16]),
+    Q8(&'a [u8]),
+}
+
+/// La atención del decode con las claves y los valores cada uno en su
+/// formato (DECISIONES §53): con `COSXAMIX_KV=q8v` las claves quedan en f16
+/// y solo los valores van en Q8_0.
+pub fn atencion_kv(
+    q: &[f32],
+    k: CapaKv<'_>,
+    v: CapaKv<'_>,
+    dims: (usize, usize, usize, usize, usize),
+    salida: &mut [f32],
+) -> Result<(), String> {
+    let q8 = matches!(k, CapaKv::Q8(_)) || matches!(v, CapaKv::Q8(_));
+    if q8 && !dims.4.is_multiple_of(32) {
+        return Err(format!("cabezas de {}: Q8_0 pide múltiplos de 32", dims.4));
+    }
+    match (k, v) {
+        (CapaKv::F16(k), CapaKv::F16(v)) => atencion_con(q, k, v, dims, salida),
+        (CapaKv::F16(k), CapaKv::Q8(v)) => atencion_con(q, k, v, dims, salida),
+        (CapaKv::Q8(k), CapaKv::F16(v)) => atencion_con(q, k, v, dims, salida),
+        (CapaKv::Q8(k), CapaKv::Q8(v)) => atencion_con(q, k, v, dims, salida),
+    }
+}
+
 /// Lo que la atención necesita de un valor del caché: el producto punto de
 /// una fila contra `q` y sumarla escalada.
 trait ValorKv: Copy + Sync {
+    /// Cuántos elementos ocupa una fila de `dim` valores.
+    fn por_fila(dim: usize) -> usize {
+        dim
+    }
     fn punto(q: &[f32], fila: &[Self]) -> f32;
     fn sumar(destino: &mut [f32], peso: f32, fila: &[Self]);
 }
@@ -1527,6 +1613,83 @@ impl ValorKv for u16 {
     }
 }
 
+/// Una fila en Q8_0: bloques de 34 bytes, la escala en f16 y 32 `i8`.
+impl ValorKv for u8 {
+    fn por_fila(dim: usize) -> usize {
+        dim / 32 * 34
+    }
+    fn punto(q: &[f32], fila: &[u8]) -> f32 {
+        #[cfg(target_arch = "x86_64")]
+        if crate::kernels::cpu_avx2() {
+            // SAFETY: AVX2, FMA y F16C; `fila` son bloques enteros y `q`
+            // mide 32 por bloque (lo comprueba `atencion_con`).
+            return unsafe { punto_q8_avx2(q, fila) };
+        }
+        let mut total = 0f32;
+        for (b, bloque) in fila.as_chunks::<34>().0.iter().enumerate() {
+            let d = crate::quant::leer_f16(bloque, 0);
+            let s: f32 = bloque[2..]
+                .iter()
+                .zip(&q[b * 32..b * 32 + 32])
+                .map(|(w, x)| *w as i8 as f32 * x)
+                .sum();
+            total += d * s;
+        }
+        total
+    }
+    fn sumar(destino: &mut [f32], peso: f32, fila: &[u8]) {
+        #[cfg(target_arch = "x86_64")]
+        if crate::kernels::cpu_avx2() {
+            // SAFETY: lo mismo que arriba.
+            unsafe { sumar_q8_avx2(destino, peso, fila) };
+            return;
+        }
+        for (b, bloque) in fila.as_chunks::<34>().0.iter().enumerate() {
+            let pd = peso * crate::quant::leer_f16(bloque, 0);
+            for (d, w) in destino[b * 32..b * 32 + 32].iter_mut().zip(&bloque[2..]) {
+                *d += pd * *w as i8 as f32;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn punto_q8_avx2(q: &[f32], fila: &[u8]) -> f32 {
+    use std::arch::x86_64::*;
+    let mut acc = _mm256_setzero_ps();
+    for b in 0..fila.len() / 34 {
+        let p = fila.as_ptr().add(b * 34);
+        let d = _mm256_set1_ps(crate::kernels::x86::f16_en(p));
+        let mut s = _mm256_setzero_ps();
+        for j in 0..4 {
+            let w = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                p.add(2 + 8 * j) as *const __m128i
+            )));
+            s = _mm256_fmadd_ps(_mm256_loadu_ps(q.as_ptr().add(b * 32 + 8 * j)), w, s);
+        }
+        acc = _mm256_fmadd_ps(s, d, acc);
+    }
+    crate::kernels::x86::reducir_f32(acc)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn sumar_q8_avx2(destino: &mut [f32], peso: f32, fila: &[u8]) {
+    use std::arch::x86_64::*;
+    for b in 0..fila.len() / 34 {
+        let p = fila.as_ptr().add(b * 34);
+        let pd = _mm256_set1_ps(peso * crate::kernels::x86::f16_en(p));
+        for j in 0..4 {
+            let w = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                p.add(2 + 8 * j) as *const __m128i
+            )));
+            let d = destino.as_mut_ptr().add(b * 32 + 8 * j);
+            _mm256_storeu_ps(d, _mm256_fmadd_ps(pd, w, _mm256_loadu_ps(d)));
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn punto_f16_avx2(q: &[f32], fila: &[u16]) -> f32 {
@@ -1562,10 +1725,10 @@ unsafe fn sumar_f16_avx2(destino: &mut [f32], peso: f32, fila: &[u16]) {
 /// Se reparte **por token y cabeza**: cada par escribe su tramo de la salida.
 /// Repartida solo por token, en el decode —un token— corría en un hilo: con
 /// 380 tokens de contexto, ~56 millones de FMA por token del 3B en un núcleo.
-fn atencion_con<T: ValorKv>(
+fn atencion_con<T: ValorKv, U: ValorKv>(
     q: &[f32],
     k: &[T],
-    v: &[T],
+    v: &[U],
     (tokens, total, cabezas, cabezas_kv, dim_cabeza): (usize, usize, usize, usize, usize),
     salida: &mut [f32],
 ) -> Result<(), String> {
@@ -1578,11 +1741,15 @@ fn atencion_con<T: ValorKv>(
         return Err(format!("{tokens} tokens nuevos y solo {total} en total"));
     }
     let ancho_q = cabezas * dim_cabeza;
-    let ancho_kv = cabezas_kv * dim_cabeza;
+    // En elementos del caché: en Q8_0 una fila no mide `dim_cabeza`.
+    let fila_kv = T::por_fila(dim_cabeza);
+    let ancho_kv = cabezas_kv * fila_kv;
+    let fila_v = U::por_fila(dim_cabeza);
+    let ancho_v = cabezas_kv * fila_v;
     for (quien, tiene, debe) in [
         ("q", q.len(), tokens * ancho_q),
         ("k", k.len(), total * ancho_kv),
-        ("v", v.len(), total * ancho_kv),
+        ("v", v.len(), total * ancho_v),
         ("salida", salida.len(), tokens * ancho_q),
     ] {
         if tiene != debe {
@@ -1606,10 +1773,11 @@ fn atencion_con<T: ValorKv>(
             let mut puntos = vec![0f32; visibles];
 
             let qh = &q[t * ancho_q + h * dim_cabeza..][..dim_cabeza];
-            let base_kv = (h / por_grupo) * dim_cabeza;
+            let base_kv = (h / por_grupo) * fila_kv;
+            let base_v = (h / por_grupo) * fila_v;
 
             for (p, punto) in puntos.iter_mut().enumerate() {
-                let kh = &k[p * ancho_kv + base_kv..][..dim_cabeza];
+                let kh = &k[p * ancho_kv + base_kv..][..fila_kv];
                 *punto = T::punto(qh, kh) * escala;
             }
             // La máscara causal ya está aplicada por construcción: solo se
@@ -1619,8 +1787,8 @@ fn atencion_con<T: ValorKv>(
 
             destino.fill(0.0);
             for (p, peso) in puntos.iter().enumerate() {
-                let vh = &v[p * ancho_kv + base_kv..][..dim_cabeza];
-                T::sumar(destino, *peso, vh);
+                let vh = &v[p * ancho_v + base_v..][..fila_v];
+                U::sumar(destino, *peso, vh);
             }
         });
     Ok(())
@@ -1629,6 +1797,45 @@ fn atencion_con<T: ValorKv>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// La atención con el caché en Q8_0 (DECISIONES §53) contra la de f32
+    /// sobre el mismo caché descuantizado: tienen que dar lo mismo, salvo el
+    /// orden de las sumas. Con atención agrupada (4 cabezas, 2 de kv), cabezas
+    /// de 64 y 3 tokens nuevos sobre 9.
+    #[test]
+    fn la_atencion_en_q8_es_la_de_f32_con_el_cache_descuantizado() {
+        let (t, total, h, hkv, d) = (3usize, 9usize, 4usize, 2usize, 64usize);
+        let q: Vec<f32> = (0..t * h * d).map(|i| (i as f32 * 0.11).sin()).collect();
+        let k: Vec<f32> = (0..total * hkv * d)
+            .map(|i| (i as f32 * 0.07).cos() * 2.0)
+            .collect();
+        let v: Vec<f32> = (0..total * hkv * d)
+            .map(|i| (i as f32 * 0.05).sin() * 3.0)
+            .collect();
+        let (mut kq, mut vq) = (Vec::new(), Vec::new());
+        crate::quant::cuantizar_bloques(TipoGgml::Q8_0, &k, &mut kq).unwrap();
+        crate::quant::cuantizar_bloques(TipoGgml::Q8_0, &v, &mut vq).unwrap();
+        let (mut k32, mut v32) = (vec![0f32; k.len()], vec![0f32; v.len()]);
+        crate::quant::descuantizar(TipoGgml::Q8_0, &kq, &mut k32).unwrap();
+        crate::quant::descuantizar(TipoGgml::Q8_0, &vq, &mut v32).unwrap();
+        let dims = (t, total, h, hkv, d);
+        let mut a = vec![0f32; t * h * d];
+        let mut b = vec![0f32; t * h * d];
+        atencion(&q, &k32, &v32, dims, &mut a).unwrap();
+        atencion_q8(&q, &kq, &vq, dims, &mut b).unwrap();
+        for (x, y) in a.iter().zip(&b) {
+            assert!((x - y).abs() <= 1e-4 * x.abs().max(1.0), "{x} contra {y}");
+        }
+        // Y cerca de la atención con el caché sin cuantizar.
+        let mut c = vec![0f32; t * h * d];
+        atencion(&q, &k, &v, dims, &mut c).unwrap();
+        let err: f32 = c
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, f32::max);
+        assert!(err < 0.05, "error de cuantizar el caché: {err}");
+    }
 
     /// Pesos Q8_0 donde la cuenta se puede hacer a mano.
     ///
@@ -1875,6 +2082,97 @@ mod tests {
     /// el camino con buffer, que desempaqueta con `quant::desempaquetar_i8`:
     /// si el kernel leyera mal el orden de los bits, no coincidirían. Se
     /// prueban el de AVX2 (por `matmul_i8_fusionado`) y el escalar.
+    /// El kernel de varias filas (DECISIONES §50) contra el de una, en los
+    /// cuatro formatos que lo tienen, con 2 a 5 filas de entrada (5 pasa por
+    /// un grupo de 4 y uno de 1). Tiene que dar lo mismo **bit a bit**: si
+    /// no, verificar un borrador elige otro token que generar de a uno.
+    #[test]
+    fn el_de_varias_filas_coincide_con_el_de_una() {
+        for (tipo, bloque, por) in [
+            (TipoGgml::Q3K, 110usize, 256usize),
+            (TipoGgml::Q6K, 210, 256),
+            (TipoGgml::Q5_0, 22, 32),
+            (TipoGgml::Q8_0, 34, 32),
+        ] {
+            let (k, n) = (512usize, 24usize);
+            let mut pesos: Vec<u8> = (0..n * k / por * bloque)
+                .map(|i| ((i * 131 + 7) % 253) as u8)
+                .collect();
+            // Una `d` finita por bloque: al principio en Q5_0/Q8_0, al final
+            // en Q3_K y Q6_K.
+            for b in pesos.chunks_mut(bloque) {
+                let d = &0x2C00u16.to_le_bytes();
+                if por == 32 {
+                    b[..2].copy_from_slice(d);
+                } else {
+                    b[bloque - 2..].copy_from_slice(d);
+                }
+            }
+            for m in 2..=5usize {
+                let x: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.037).sin()).collect();
+                let mut varias = vec![0f32; m * n];
+                matmul_i8_fusionado((m, k, n), &x, &pesos, tipo, &mut varias).unwrap();
+                let mut una = vec![0f32; n];
+                for f in 0..m {
+                    matmul_i8_fusionado((1, k, n), &x[f * k..(f + 1) * k], &pesos, tipo, &mut una)
+                        .unwrap();
+                    // Bit a bit: la especulativa lo necesita (§50).
+                    assert_eq!(una, varias[f * n..(f + 1) * n], "{tipo:?} m={m} fila {f}");
+                }
+            }
+        }
+    }
+
+    /// Q5_0 y Q8_0, con el ancho del 0,5B (896, que no es múltiplo de 256):
+    /// el fusionado —AVX2 si hay— y el escalar contra el camino con buffer,
+    /// con una y con tres filas (DECISIONES §49).
+    #[test]
+    fn el_fusionado_de_q5_0_y_q8_0_coincide_con_el_de_buffer() {
+        let (k, n) = (896usize, 40usize);
+        for (tipo, bloque) in [(TipoGgml::Q5_0, 22usize), (TipoGgml::Q8_0, 34)] {
+            let mut pesos: Vec<u8> = (0..n * k / 32 * bloque)
+                .map(|i| ((i * 97 + 29) % 251) as u8)
+                .collect();
+            for b in pesos.chunks_mut(bloque) {
+                b[..2].copy_from_slice(&0x2C00u16.to_le_bytes());
+            }
+            for m in [1usize, 3] {
+                let x: Vec<f32> = (0..m * k).map(|i| (i as f32 * 0.021).cos()).collect();
+                let mut con_buffer = vec![0f32; m * n];
+                let mut fusionado = vec![0f32; m * n];
+                matmul_i8_directo((m, k, n), &x, &pesos, tipo, &mut con_buffer).unwrap();
+                matmul_i8_fusionado((m, k, n), &x, &pesos, tipo, &mut fusionado).unwrap();
+                let escala = con_buffer.iter().fold(0f32, |a, v| a.max(v.abs()));
+                for (a, b) in con_buffer.iter().zip(&fusionado) {
+                    assert!((a - b).abs() <= escala * 1e-5, "{tipo:?}: {a} contra {b}");
+                }
+                if m > 1 {
+                    continue;
+                }
+                let mut xq = vec![0i8; k];
+                let mut xe = vec![0f32; k / 32];
+                cuantizar_i8_en(&x, &mut xq, &mut xe, 32);
+                let xs: Vec<f32> = xq
+                    .chunks(32)
+                    .map(|c| c.iter().map(|v| *v as i32).sum::<i32>() as f32)
+                    .collect();
+                let bytes_fila = k / 32 * bloque;
+                for (j, esperado) in con_buffer.iter().enumerate() {
+                    let fila = &pesos[j * bytes_fila..(j + 1) * bytes_fila];
+                    let v = if tipo == TipoGgml::Q5_0 {
+                        crate::kernels::scalar::dot_q5_0_i8(fila, &xq, &xe, &xs)
+                    } else {
+                        crate::kernels::scalar::dot_q8_0_i8(fila, &xq, &xe, &xs)
+                    };
+                    assert!(
+                        (v - esperado).abs() <= escala * 1e-5,
+                        "{tipo:?} escalar: {v} contra {esperado}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn el_fusionado_de_q6k_coincide_con_el_de_buffer() {
         let (k, n) = (512usize, 40usize);

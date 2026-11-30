@@ -272,11 +272,15 @@ the RAM. Speculative decoding stays out: with the engine near the ceiling, the
 numbers still don't add up (ROADMAP §5).
 
 What can move the ceiling most now is **weights as formulas** (ROADMAP §12):
-quantizing 8 weights at a time on the E8 lattice gave, on the whole 0.5B, the
-score of Q3_K at 2.06 bits per weight instead of 3.44
-([DECISIONES §40](DECISIONES.md)). If it holds on the 3B, the model would weigh
-half, and the decode, which runs at the pace of RAM, would go close to twice as
-fast.
+quantizing 8 weights at a time on the E8 lattice, compensating each group's
+error with the Hessian of real inputs, leaves the whole 0.5B with a third of
+the KL of Q2_K at 20% fewer bits (~2.1 per weight; [DECISIONES §42](DECISIONES.md)).
+With two E8 points per group (**residual E8**), the 3B calibrated with
+conversations the model itself writes scores **11 of 15 on the battery, the
+same as in F16, at 4.125 bits per weight**, and 9 of 15 at 3.125 against 7
+for Q3_K ([§46](DECISIONES.md)). It would weigh 14% less than in Q4_K_M without
+losing answers, but it still needs a kernel that reads it without losing
+speed: today's reads at half the speed of Q4_K ([§47](DECISIONES.md)).
 
 Later on, as a separate project, **QCML** will be born (`.qcml`, *Quantum
 Compression for Machine Learning*): an in-house format that aims to **beat GGUF
@@ -294,13 +298,13 @@ family: five sizes the project defines, initialises and writes as GGUF.
 
 | model | parameters | Q8_0 | cache/token |
 |---|---:|---:|---:|
-| daiss-mini | 0.08 B | 0.08 GB | 3.0 KB |
-| daiss-0.5b | 0.63 B | 0.62 GB | 12.0 KB |
-| daiss-3b | 3.40 B | 3.36 GB | 36.0 KB |
-| daiss-7b | 7.61 B | 7.54 GB | 56.0 KB |
-| daiss-14b | 14.77 B | 14.62 GB | 192.0 KB |
+| daiss-mini | 0.08 B | 0.08 GB | 1.6 KB |
+| daiss-0.5b | 0.63 B | 0.62 GB | 6.4 KB |
+| daiss-3b | 3.40 B | 3.36 GB | 19.1 KB |
+| daiss-7b | 7.61 B | 7.54 GB | 29.8 KB |
+| daiss-14b | 14.77 B | 14.62 GB | 102.0 KB |
 
-The attention cache is f16 since 0.12.0; in f32 it was twice as much.
+The attention cache is Q8_0, with the keys balanced per channel (DECISIONES §53): 47% less than f16, the format since 0.12.0, and a quarter of f32.
 
 ```
 cargo run --release --example create_daiss

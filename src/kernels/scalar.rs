@@ -323,6 +323,65 @@ pub fn dot_q6k_i8(bloques: &[u8], xq: &[i8], xe: &[f32], xs: &[f32]) -> f32 {
     total
 }
 
+/// Producto punto de una fila en **Q5_0** contra una entrada en `i8`, sin
+/// materializar los pesos. Referencia del kernel fusionado (DECISIONES §49).
+///
+/// El bloque mide 22 bytes por 32 valores: la escala en `f16`, 4 bytes `qh`
+/// con el quinto bit de cada valor —el bit `i` es del valor `i`— y 16 bytes
+/// de nibbles, los bajos para los valores 0 a 15 y los altos para 16 a 31.
+/// Cada valor es `u − 16` con `u` de 0 a 31, así que
+/// `Σ x·q = Σ x·u − 16·Σx`, con la suma de la entrada ya calculada.
+pub fn dot_q5_0_i8(bloques: &[u8], xq: &[i8], xe: &[f32], xs: &[f32]) -> f32 {
+    debug_assert!(xq.len().is_multiple_of(32));
+    debug_assert_eq!(xe.len(), xq.len() / 32);
+    debug_assert_eq!(xs.len(), xe.len());
+    let mut total = 0f32;
+    for b in 0..xq.len() / 32 {
+        let o = b * 22;
+        let d = crate::quant::leer_f16(bloques, o);
+        let qh = u32::from_le_bytes([
+            bloques[o + 2],
+            bloques[o + 3],
+            bloques[o + 4],
+            bloques[o + 5],
+        ]);
+        let qs = &bloques[o + 6..o + 22];
+        let x = &xq[b * 32..b * 32 + 32];
+        let mut entero = 0i32;
+        for (i, v) in x.iter().enumerate() {
+            let nibble = if i < 16 {
+                qs[i] & 0x0F
+            } else {
+                qs[i - 16] >> 4
+            };
+            let u = nibble as i32 | (((qh >> i) & 1) as i32) << 4;
+            entero += *v as i32 * u;
+        }
+        total += d * xe[b] * (entero as f32 - 16.0 * xs[b]);
+    }
+    total
+}
+
+/// Producto punto de una fila en **Q8_0** contra una entrada en `i8`.
+/// Referencia del kernel fusionado: 34 bytes por bloque de 32, la escala en
+/// `f16` y los 32 valores en `i8`. Sin desplazamiento, así que `xs` no se usa.
+pub fn dot_q8_0_i8(bloques: &[u8], xq: &[i8], xe: &[f32], _xs: &[f32]) -> f32 {
+    debug_assert!(xq.len().is_multiple_of(32));
+    debug_assert_eq!(xe.len(), xq.len() / 32);
+    let mut total = 0f32;
+    for b in 0..xq.len() / 32 {
+        let o = b * 34;
+        let d = crate::quant::leer_f16(bloques, o);
+        let entero: i32 = bloques[o + 2..o + 34]
+            .iter()
+            .zip(&xq[b * 32..b * 32 + 32])
+            .map(|(w, x)| *w as i8 as i32 * *x as i32)
+            .sum();
+        total += d * xe[b] * entero as f32;
+    }
+    total
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

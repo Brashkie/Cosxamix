@@ -8,6 +8,13 @@
 //! Un daiss entrenado acá trae el vocabulario en el GGUF: se pasa el mismo
 //! archivo como tokenizador. `COSXAMIX_PROMPT` cambia el texto del final, que
 //! para un modelo sin chat es lo que continúa.
+//!
+//! `COSXAMIX_PROMPT_VELOCIDAD` cambia el de la medición (por defecto «Hola.»).
+//! La tasa resta un pedido de 1 token a uno de `tokens`, y solo vale si los dos
+//! paran por el máximo: con «Hola.» el largo termina solo a los ~19 tokens, y
+//! comparar el motor con y sin n-gramas así daba un 6% falso (DECISIONES
+//! §52): el bucle de a uno hace un forward de más al parar por el máximo y
+//! el de n-gramas no, así que la resta no se cancelaba.
 
 use std::path::Path;
 use std::time::Instant;
@@ -33,7 +40,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         modelo: "medir".into(),
         mensajes: vec![Mensaje {
             rol: "user".into(),
-            contenido: "Hola.".into(),
+            contenido: std::env::var("COSXAMIX_PROMPT_VELOCIDAD")
+                .unwrap_or_else(|_| "Hola.".into()),
         }],
         temperatura: 0.0,
         max_tokens: max,

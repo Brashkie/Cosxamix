@@ -244,7 +244,9 @@ impl Motor for MotorPropio {
             cache.limpiar();
         }
 
-        let mut muestreador = Muestreador::nuevo(42, p.temperatura, 0.9);
+        // min-p 0,05 por defecto; `COSXAMIX_MUESTREO` elige otra (§55).
+        let mut muestreador =
+            Muestreador::con_regla(42, p.temperatura, Muestreador::regla_del_entorno(0.9));
         let mut logits = c
             .modelo
             .forward(&entrada[comun..], &mut cache)
@@ -254,7 +256,47 @@ impl Motor for MotorPropio {
         let contexto = c.modelo.cfg.contexto;
         let mut salida: Vec<u32> = Vec::new();
         let mut emitido = String::new();
-        for _ in 0..p.max_tokens {
+
+        // Con un borrador de n-gramas del mismo texto (DECISIONES §52): la
+        // misma distribución de respuestas, sin RAM extra, 4-13% más rápido.
+        // `COSXAMIX_SIN_NGRAMAS` vuelve a generar de a un token.
+        static NGRAMAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let ngramas = *NGRAMAS.get_or_init(|| std::env::var_os("COSXAMIX_SIN_NGRAMAS").is_none());
+        if ngramas {
+            let fines: Vec<u32> = [c.fin_turno, eos].into_iter().flatten().collect();
+            let tokenizer = &c.tokenizer;
+            let mut vistos: Vec<u32> = Vec::new();
+            let (s, esp) = c
+                .modelo
+                .continuar_con_ngramas(
+                    &entrada,
+                    &logits,
+                    p.max_tokens as usize,
+                    1,
+                    &mut muestreador,
+                    &mut cache,
+                    &fines,
+                    |t| {
+                        vistos.push(t);
+                        let completo = tokenizer.decodificar(&vistos, true);
+                        if let Some(nuevo) = completo.strip_prefix(emitido.as_str()) {
+                            if !nuevo.is_empty() {
+                                let seguir = emitir(nuevo);
+                                emitido = completo;
+                                return seguir;
+                            }
+                        }
+                        true
+                    },
+                )
+                .map_err(|e| interno(format!("generar: {e}")))?;
+            // `COSXAMIX_VER_NGRAMAS`: cómo le fue al borrador, por respuesta.
+            if std::env::var_os("COSXAMIX_VER_NGRAMAS").is_some() {
+                eprintln!("  n-gramas: {esp:?}");
+            }
+            salida = s;
+        }
+        for _ in 0..if ngramas { 0 } else { p.max_tokens } {
             let t = muestreador.elegir(&logits);
             if Some(t) == c.fin_turno || Some(t) == eos {
                 break;
@@ -272,7 +314,9 @@ impl Motor for MotorPropio {
                     emitido = completo.clone();
                 }
             }
-            if cortado || cache.largo() >= contexto {
+            // El último no pasa por `forward`: sus logits no se usarían
+            // (DECISIONES §52).
+            if cortado || cache.largo() >= contexto || salida.len() >= p.max_tokens as usize {
                 break;
             }
             logits = c

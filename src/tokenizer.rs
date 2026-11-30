@@ -45,7 +45,7 @@ pub const BASE: usize = 256;
 /// propósito: acá las claves son del propio corpus, y entrenar pasa más tiempo
 /// en esa defensa que contando.
 #[derive(Default)]
-struct HashRapido(u64);
+pub(crate) struct HashRapido(u64);
 
 const MEZCLA: u64 = 0x9E37_79B9_7F4A_7C15;
 
@@ -69,7 +69,7 @@ impl Hasher for HashRapido {
     }
 }
 
-type MapaRapido<K, V> = HashMap<K, V, BuildHasherDefault<HashRapido>>;
+pub(crate) type MapaRapido<K, V> = HashMap<K, V, BuildHasherDefault<HashRapido>>;
 
 /// Las fusiones, `(izquierda, derecha) -> (rango, token nuevo)`, en una sola
 /// tabla plana con direccionamiento abierto.
@@ -161,10 +161,10 @@ pub struct Bpe {
 
 /// Desde este largo, codificar recuerda las palabras ya vistas. Por debajo no
 /// se repiten lo suficiente como para pagar la tabla.
-const TEXTO_LARGO: usize = 8 << 10;
+pub(crate) const TEXTO_LARGO: usize = 8 << 10;
 
 /// Desde este largo, codificar se reparte en los núcleos, de a trozos de esto.
-const TROZO_PARALELO: usize = 1 << 20;
+pub(crate) const TROZO_PARALELO: usize = 1 << 20;
 
 /// Una palabra más larga que esto se codifica con cola de prioridad en vez de
 /// recorrer el vector: con un texto sin espacios —un base64, un enlace largo—
@@ -705,7 +705,7 @@ impl Bpe {
 ///
 /// En paralelo, partiendo en saltos de línea: un salto de línea siempre es una
 /// pieza suelta, así que cortar ahí no cambia ninguna palabra.
-fn contar_palabras(corpus: &str) -> Vec<(Vec<u32>, u64)> {
+pub(crate) fn contar_palabras(corpus: &str) -> Vec<(Vec<u32>, u64)> {
     let cuenta = cortes_en_lineas(corpus, TROZO_PARALELO)
         .par_windows(2)
         .map(|c| {
@@ -732,7 +732,7 @@ fn contar_palabras(corpus: &str) -> Vec<(Vec<u32>, u64)> {
 /// Dónde cortar un texto en trozos de al menos `trozo` bytes, siempre después
 /// de un salto de línea: un salto de línea es una pieza suelta, así que cortar
 /// ahí no cambia ninguna palabra.
-fn cortes_en_lineas(texto: &str, trozo: usize) -> Vec<usize> {
+pub(crate) fn cortes_en_lineas(texto: &str, trozo: usize) -> Vec<usize> {
     let mut cortes = vec![0];
     while *cortes.last().unwrap() + trozo < texto.len() {
         let desde = cortes.last().unwrap() + trozo;

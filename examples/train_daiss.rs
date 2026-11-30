@@ -10,7 +10,8 @@
 //!
 //!     COSXAMIX_VOCAB=bytes cargo run --release --features training,zig,c --example train_daiss -- corpus.txt
 //!
-//! `COSXAMIX_VOCAB` es `bytes` o un número (BPE de ese tamaño). `COSXAMIX_MINUTOS`,
+//! `COSXAMIX_VOCAB` es `bytes`, un número (BPE de ese tamaño) o `unigram` y un
+//! número (`unigram8192`: el de `src/unigram.rs`, DECISIONES §54). `COSXAMIX_MINUTOS`,
 //! `COSXAMIX_LOTE`, `COSXAMIX_LARGO`, `COSXAMIX_LR`, `COSXAMIX_SALIDA` (GGUF) y
 //! `COSXAMIX_TT` (rango: las tablas de vocabulario en Tensor-Train desde el
 //! principio). Las secuencias del lote se reparten solas entre los núcleos.
@@ -30,6 +31,42 @@ use cosxamix::gguf::TipoGgml;
 use cosxamix::tokenizer::Bpe;
 use cosxamix::training::full::ModeloCompleto;
 use cosxamix::training::AdamW;
+use cosxamix::unigram::Unigram;
+
+/// El tokenizador de la corrida: el BPE propio o el unigram.
+enum Tok {
+    Bpe(Box<Bpe>),
+    Unigram(Box<Unigram>),
+}
+
+impl Tok {
+    fn tamano(&self) -> usize {
+        match self {
+            Tok::Bpe(b) => b.tamano(),
+            Tok::Unigram(u) => u.tamano(),
+        }
+    }
+    fn codificar(&self, t: &str) -> Vec<u32> {
+        match self {
+            Tok::Bpe(b) => b.codificar(t),
+            Tok::Unigram(u) => u.codificar(t),
+        }
+    }
+    fn codificar_bytes(&self, t: &[u8]) -> Vec<u32> {
+        match self {
+            Tok::Bpe(b) => b.codificar_bytes(t),
+            Tok::Unigram(u) => u.codificar_bytes(t),
+        }
+    }
+    /// Lo que escribe el modelo puede cortar un carácter a la mitad.
+    fn decodificar(&self, ids: &[u32]) -> Result<String, String> {
+        let b = match self {
+            Tok::Bpe(b) => b.decodificar_bytes(ids)?,
+            Tok::Unigram(u) => u.decodificar_bytes(ids)?,
+        };
+        Ok(String::from_utf8_lossy(&b).into_owned())
+    }
+}
 
 fn env<T: std::str::FromStr>(k: &str, defecto: T) -> T {
     std::env::var(k)
@@ -86,10 +123,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let b = Bpe::solo_bytes();
         let a = b.codificar_bytes(entreno.as_bytes());
         let p = b.codificar_bytes(prueba.as_bytes());
-        (b, a, p)
+        (Tok::Bpe(Box::new(b)), a, p)
     } else {
-        let b = Bpe::entrenar(entreno, vocab.parse()?);
-        let a = b.codificar(entreno);
+        let b = match vocab.strip_prefix("unigram") {
+            Some(n) => Tok::Unigram(Box::new(Unigram::entrenar(entreno, n.parse()?))),
+            None => Tok::Bpe(Box::new(Bpe::entrenar(entreno, vocab.parse()?))),
+        };
+        // `COSXAMIX_REGULARIZAR=alfa,copias`: con el unigram, el texto de
+        // entrenamiento partido `copias` veces sorteando (Kudo, 2018). La
+        // prueba siempre con Viterbi.
+        let a = match (&b, std::env::var("COSXAMIX_REGULARIZAR")) {
+            (Tok::Unigram(u), Ok(r)) => {
+                let (alfa, copias) = r.split_once(',').ok_or("REGULARIZAR: alfa,copias")?;
+                let (alfa, copias): (f32, u64) = (alfa.parse()?, copias.parse()?);
+                println!("  regularización: alfa {alfa}, {copias} copias");
+                (0..copias)
+                    .flat_map(|c| u.codificar_muestreando(entreno, alfa, c + 1))
+                    .collect()
+            }
+            _ => b.codificar(entreno),
+        };
         let p = b.codificar(prueba);
         (b, a, p)
     };
@@ -160,15 +213,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let mut azar = Azar::con_semilla(7);
-    let total = minutos * 60.0;
+    // `COSXAMIX_PASOS`: la corrida se mide en pasos y no en minutos, así que
+    // otro programa en la CPU la hace más lenta pero no la cambia. Los pasos
+    // se cuentan como "segundos" de un reloj propio.
+    let pasos_fijos: usize = env("COSXAMIX_PASOS", 0);
+    let total = if pasos_fijos > 0 {
+        pasos_fijos as f64
+    } else {
+        minutos * 60.0
+    };
     // Diez medidas en toda la corrida, no más de una por minuto.
-    let cada = (total / 10.0).max(60.0);
+    let cada = if pasos_fijos > 0 {
+        total / 10.0
+    } else {
+        (total / 10.0).max(60.0)
+    };
+    // El calentamiento: 30 s, o 30 pasos, que a esta escala es lo mismo.
+    let calentamiento = 30.0;
+    let mut reloj = 0f64;
     let (mut pasos, mut suma, mut desde_medida) = (0usize, 0f64, 0usize);
     let (mut entrenado, mut proxima, mut tiempo_medida) = (0f64, cada, 0f64);
     while entrenado < total {
         // Sube los primeros 30 s y baja en coseno hasta el final.
         let p = entrenado / total;
-        let calentar = (entrenado / 30.0).min(1.0);
+        let calentar = (entrenado / calentamiento).min(1.0);
         opt.lr =
             lr * (calentar * (0.5 * (1.0 + (std::f64::consts::PI * p).cos())).max(0.02)) as f32;
 
@@ -177,7 +245,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (perdida, gradientes) = m.perdida_y_gradientes(&l);
         m.aplicar(&mut opt, &gradientes);
         let duro = paso.elapsed().as_secs_f64();
-        entrenado += duro;
+        entrenado += if pasos_fijos > 0 { 1.0 } else { duro };
+        reloj += duro;
         tiempo_medida += duro;
         suma += f64::from(perdida);
         pasos += 1;
@@ -187,7 +256,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let ms = tiempo_medida * 1e3 / desde_medida as f64;
             println!(
                 "  {:>7.1}{pasos:>8}{ms:>10.0}{:>11.3}{:>12.3}",
-                entrenado / 60.0,
+                reloj / 60.0,
                 suma / desde_medida as f64,
                 bits_por_byte(&m)
             );
@@ -239,7 +308,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  {}", tok.decodificar(&sec)?.replace('\n', "\n  "));
 
     if let Ok(salida) = std::env::var("COSXAMIX_SALIDA") {
-        let n = m.exportar(TipoGgml::F32, Some(&tok), Path::new(&salida))?;
+        let Tok::Bpe(bpe) = &tok else {
+            return Err("el GGUF de daiss guarda solo el BPE: el unigram todavía no".into());
+        };
+        let n = m.exportar(TipoGgml::F32, Some(bpe), Path::new(&salida))?;
         println!();
         println!("  guardado en {salida}: {:.1} MB", n as f64 / 1_048_576.0);
     }

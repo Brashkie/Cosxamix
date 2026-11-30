@@ -182,6 +182,61 @@ medir antes de escribir código:
 - un borrador que acierte mucho más: un daiss entrenado para imitar al 3B, o
   *n*-gramas del mismo prompt, que no cuestan casi nada.
 
+**Medido en DECISIONES §48.** Verificar 4 posiciones cuesta 1,94 tokens del
+3B. El 0,5B acierta el 76% del máximo del 3B, pero cuesta 0,58 de él: como
+borrador da 0,94x. Los n-gramas encuentran en el 29% y dan ~5%. Con un
+borrador de un décimo del costo que acierte como el 0,5B, 1,3x. Lo
+siguiente: el 0,5B con la salida recortada, para medir cuánto pesa la capa
+de salida, y después un daiss borrador destilado del 3B.
+
+**Y en la §49.** El 0,5B iba lento por Q5_0 sin kernel fusionado; con él,
+20 ms por token en vez de 41,6, y como borrador da 1,11x en la cuenta.
+Recortar la salida no paga: pierde en aciertos lo que ahorra. Falta escribir
+la especulativa con K = 1 y medirla de punta a punta.
+
+**Y en la §50: escrita y medida.** `Modelo::generar_especulativo` da la misma
+respuesta que el voraz en las 36 corridas, pero con el 0,5B va a 1,03x: no
+se activa. Con los kernels de varias filas verificar 2 posiciones cuesta
+1,20 tokens; lo que falta es un borrador de un décimo del costo (el daiss
+destilado), que daría ~1,3x.
+
+**Y en la §51: n-gramas de borrador.** `Modelo::generar_con_ngramas`: 1,04x
+en voraz sin RAM extra, hasta 1,13x al reescribir un texto, exacta con un
+borrador de hasta 3. Para el bot falta la versión con muestreo, que es la
+que usa el motor.
+
+**Y en la §52: en el motor.** Con muestreo (`Muestreador::elegir_con_borrador`,
+la misma distribución) y encendido por defecto: 1,03-1,04x con temperatura,
+las mismas respuestas en voraz. WinsiBot lo recibe cuando pase a esta
+versión de Cosxamix.
+
+**El caché en Q8_0 (DECISIONES §53).** El punto del plan después de la
+especulativa: claves y valores en Q8_0, con las claves equilibradas por
+canal. 47% menos por token, KL ≤ 0,006 en los cuatro modelos, la misma
+velocidad; por defecto.
+
+**Unigram con Viterbi (DECISIONES §54).** El siguiente: un tokenizador
+unigram propio para daiss. Comprime igual que el BPE y empata a 1.500 pasos;
+queda como opción.
+
+**El muestreo según la entropía (DECISIONES §55).** El último del plan. La
+compuerta por entropía da lo mismo que min-p solo; min-p 0,05 acierta 9,92
+de 15 contra 9,42 de top-p y pasa a ser la regla del motor. WinsiBot lo
+recibe cuando pase a esta versión de Cosxamix.
+
+**Lo mismo, en los otros lenguajes (DECISIONES §56).** Q5_0 y Q8_0 en C,
+ensamblador, Zig y Fortran. La copia en C encontró que la de Rust iba a la
+mitad por una dependencia falsa que puso LLVM; arreglada. Zig quedó a
+0,8-0,93 de Rust y Fortran a 0,25-0,4, después de una segunda versión de
+cada uno.
+
+**El tokenizador y el muestreo, también (DECISIONES §57 y §58).** El
+Viterbi del unigram sobre un trie en Rust, C, Zig y Ada/SPARK: 2,1 veces más
+rápido que con `HashMap`, y los cuatro lenguajes empatan; el de SPARK tiene
+demostrado que no lee fuera de los arreglos aunque el trie esté roto, sin
+costo. La entropía de los logits con una exponencial propia en Rust, C, Zig
+y Fortran: de 934 a 85 µs.
+
 ### 6. Redes de tensores (MPS / Tensor-Train)
 
 **Medido, y el resultado reordena el punto.** `examples/measure_rank.rs` dice
@@ -520,7 +575,8 @@ cuantización**, de los dos lados.
 ### Y genera
 
 `src/sampler.rs` es el muestreador propio —temperatura y núcleo de top-p, la
-misma semántica que el `LogitsProcessor` de candle— y `Modelo::generar` hace
+misma semántica que el `LogitsProcessor` de candle; desde la §55 de
+DECISIONES el motor usa min-p— y `Modelo::generar` hace
 el prefill de una vez y después va de a un token, parando en el `eos` del
 archivo o cuando el que recibe los tokens dice que basta. Sobre el 0,5B, con
 el mismo prompt de chat que arma el bot y los dos motores calentados:
@@ -721,9 +777,22 @@ le gana a Q3_K_M en bytes con el mismo acierto, no entra.
 
 **Estado:** la idea 1 pasó el primer filtro. En 12 matrices del 0,5B en F16,
 E8 girado (2,06 bits por peso) da el mismo error que Q2_K (2,63): 0,0965
-contra 0,0957 (DECISIONES §40, `measure_lattice`). Con el 0,5B entero
-simulado acierta 5/15, como Q3_K (3,44 bits) y uno más que Q2_K (2,63), con KL
-0,43 contra 0,38. Lo siguiente: el 3B en F16 y el kernel con la tabla de E8.
+contra 0,0957 (DECISIONES §40, `measure_lattice`). Con **todas** las matrices
+del 0,5B (la simulación de la §40 era solo de las `ffn_down`), E8 solo da KL
+2,98 y Q2_K 2,28 (KL sobre dos textos); **E8 mirando la Hessiana**
+(`src/lattice.rs`, §42) —compensar el error de cada grupo en los que faltan
+con el Cholesky de `XᵀX`, en secuencia, y buscar el punto en la métrica de la
+Hessiana— la baja a **0,75** con ~2,1 bits. Q3_K, con 3,44, da 0,48. **En el 3B no
+alcanza** (§43): la KL total queda por debajo de Q2_K (0,66 contra 0,91)
+solo por el texto parecido a la calibración; en el de otro tema está peor
+(1,14 contra 0,80) y en la batería saca 1/15 contra 7/15. **Calibrado con
+chat** (§44: el 3B escribe 48 conversaciones variadas) sube a **5/15** y la
+KL de otro tema queda bajo Q2_K (0,79 contra 0,80); Q2_K sigue en 7/15.
+**E8 residual** (§46: un segundo punto de E8 cuantiza lo que deja el
+primero) **saca 11/15 como el F16 con 4,125 bits** (Q4_K, con 4,5: 10/15), y
+9/15 con 3,125 (Q3_K, con 3,44: 7/15). El kernel (§47), en enteros, lee
+a la mitad de velocidad que Q4_K: lo que cuesta es armar los puntos, no el
+diccionario. Lo siguiente: tablas por grupo, o usarlo donde el armado se reparte (prefill y decodificación especulativa).
 
 ## Decidido y cerrado
 

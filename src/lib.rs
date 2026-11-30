@@ -31,6 +31,12 @@ pub mod daiss;
 /// Tokenizador propio: BPE a nivel de bytes, con entrenamiento.
 pub mod tokenizer;
 
+/// Tokenizador unigram: una probabilidad por pieza y Viterbi para partir.
+pub mod unigram;
+
+/// El Viterbi del unigram sobre un trie, en Rust, C y Zig.
+pub mod viterbi;
+
 /// Leer un `tokenizer.json` de la forma de GPT-2 y Qwen, sin el crate `tokenizers`.
 pub mod tokenizer_json;
 
@@ -39,6 +45,9 @@ pub mod unicode_classes;
 
 /// El forward de Qwen2 sobre la pila propia, sin candle.
 pub mod forward;
+
+/// Pesos como puntos de la red E8, y cuantizar mirando la Hessiana.
+pub mod lattice;
 
 /// Elegir el siguiente token: temperatura y top-p, sin candle.
 pub mod sampler;

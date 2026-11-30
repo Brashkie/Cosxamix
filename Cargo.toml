@@ -54,6 +54,15 @@ lto           = true
 codegen-units = 1
 strip         = true
 
+# Para probar y medir mientras se trabaja: lo mismo que `release` sin LTO y en
+# paralelo, con compilación incremental. El binario que se publica sigue
+# saliendo de `release`. Medido en DECISIONES §45.
+[profile.probar]
+inherits         = "release"
+lto              = false
+codegen-units    = 16
+incremental      = true
+
 [features]
 # Los kernels en Zig NO entran por defecto: sin esto, Cosxamix compila y funciona
 # con la referencia en Rust y con AVX2, y no hace falta tener Zig instalado.
@@ -98,7 +107,8 @@ fortran = []
 
 # Las comprobaciones demostradas con SPARK (ada/src/*.adb): los limites de
 # cada tensor de un GGUF, con la ausencia de desbordes y la regla exacta
-# demostradas por GNATprove. Compiladas con el gcc de GNAT, que se busca en
+# demostradas por GNATprove, y el Viterbi del unigram sobre un trie, que no
+# lee fuera de los arreglos aunque el trie este roto (COSXAMIX_VITERBI=ada). Compiladas con el gcc de GNAT, que se busca en
 # COSXAMIX_GNAT_GCC, en la cache de Alire o en el PATH (`alr exec`). Sin la
 # feature rige la misma regla escrita en Rust, y un test compara las dos.
 #

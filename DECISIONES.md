@@ -52,8 +52,25 @@ lo que había, o por habilitar una plataforma donde no había nada.
 | 37 | Qwen3 y el primer kernel en Fortran | adoptados; Fortran empata en x86 |
 | 38 | El prefill de 47 a 57 tok/s, binario −22% | adoptado |
 | 39 | La memoria del motor; caché en f16, atención por cabeza | adoptado |
-| 40 | Pesos como fórmulas: E8 | primer filtro pasado, falta el kernel |
+| 40 | Pesos como fórmulas: E8 | primer filtro pasado; la simulación era solo `ffn_down` (§42) |
 | 41 | Ada/SPARK: los límites de cada tensor | adoptado, 110 obligaciones |
+| 42 | E8 con la Hessiana, secuencial y en su métrica | un tercio de la KL de Q2_K con −20% de bits; no alcanza a Q3_K; en el 0,5B (§43) |
+| 43 | E8 en el 3B | KL 0,66 contra 0,91 de Q2_K, pero batería 1/15 contra 7/15: la calibración no generaliza |
+| 44 | Calibrar con chat | el modelo escribe su calibración: 5/15 en vez de 1/15, KL de otro tema bajo Q2_K |
+| 45 | Perfil `probar` | recompilar en 5,2 s en vez de 29,2, misma velocidad en F16 |
+| 46 | E8 residual | 11/15 como el F16 con 4,125 bits; 9/15 con 3,125 contra 7/15 de Q3_K |
+| 47 | El kernel de E8 | en enteros y en frío, 0,48x de Q4_K: lo que cuesta es armar los puntos, no el diccionario |
+| 48 | La especulativa, otra vez | verificar 4 cuesta 1,94 tokens; el 0,5B acierta el 76% pero cuesta 0,58 del 3B: falta un borrador de 0,1 |
+| 49 | Q5_0 y Q8_0 fusionados | el 0,5B de 41,6 a 20 ms por token; como borrador, 1,11x en la cuenta; recortar la salida no sirve |
+| 50 | La especulativa, escrita y medida | exacta (0 de 36 respuestas distintas) pero 1,03x; kernels de varias filas: verificar 2 cuesta 1,20 y no 1,34 |
+| 51 | Borrador de n-gramas | 1,04x sin RAM extra, hasta 1,13x al reescribir un texto; borrador de 3 como mucho, para que sea exacta |
+| 52 | N-gramas en el motor, con muestreo | la misma distribución, 1,03-1,04x con temperatura; encendido por defecto; un 6% «más lento» que era la medición |
+| 53 | El caché en Q8_0, con las claves equilibradas | 47% menos por token, KL 0,0015 en el 3B y ≤ 0,006 en los cuatro modelos, misma velocidad; por defecto |
+| 54 | Unigram con Viterbi contra BPE, para daiss | comprime igual (±1%); aprende más rápido al principio y empata a 1.500 pasos; queda como opción, el BPE sigue |
+| 55 | Muestrear según la entropía, y min-p | la compuerta por entropía da lo mismo que min-p solo; min-p 0,05 acierta 9,92/15 contra 9,42 de top-p, por defecto en el motor |
+| 56 | Q5_0 y Q8_0 en cinco lenguajes | C iba al doble que los intrínsecos de Rust con el mismo algoritmo: una dependencia falsa que puso LLVM; arreglada, Rust al doble; el forward no cambia (RAM) |
+| 57 | El Viterbi del unigram sobre un trie, en Rust, C, Zig y Ada/SPARK | 2,1 veces más rápido que con `HashMap`, los mismos tokens; los cuatro empatan, y el de SPARK tiene demostrado que no lee fuera de los arreglos |
+| 58 | La entropía de los logits en Rust, C, Zig y Fortran | una exponencial propia en f32: de 934 a 85 µs por token en Rust; C 122, Zig 140, Fortran 212 |
 | A-D | [las cuatro investigaciones recibidas](#apéndice-las-investigaciones-recibidas-una-por-una) | qué se tomó de cada una |
 
 ---
@@ -2739,7 +2756,8 @@ extremos de cada matriz, que es justo donde Q2_K sufre.
 
 Es el primer filtro, no el veredicto: lo que decide es el modelo entero.
 
-**El modelo entero.** `measure_lattice simular` escribe copias del 0,5B en F16
+**El modelo entero** —que no lo era: ver la corrección en la §42, solo
+entraban las `ffn_down`—. `measure_lattice simular` escribe copias del 0,5B en F16
 con las 24 matrices de las capas pasadas por cada esquema y de vuelta (los
 embeddings, en F16 en todas): el motor las corre tal cual, sin kernel nuevo.
 `measure_lattice kl` compara token por token contra el original sobre un
@@ -2813,6 +2831,1056 @@ de `modelos/` —oficiales, daiss, Chavín, simulados— con las dos reglas: los
 pasan. El CI tiene un job que demuestra con GNATprove y corre los tests con la
 feature. GNAT no compila para Android: ahí rige siempre la regla en Rust.
 
+## 42. E8 con la Hessiana: un tercio de la KL de Q2_K con menos bits
+
+**Primero, una corrección de la §40.** `simular` solo tomaba las matrices con
+filas múltiplo de 256, y en el 0,5B (ancho 896) eso deja afuera q, k, v, la
+salida de la atención, gate y up: las «24 matrices» eran solo las 24
+`ffn_down`. La comparación fue pareja —los tres esquemas pasaron por las
+mismas—, pero no era «el modelo entero». Ahora entran las 168: los k-quants
+van por bloques de 256 del tensor entero, y E8 gira y escala por tramos de
+cada fila de 256 o, si no divide, de 128 (`lattice::bloque_para`: en el 0,5B,
+2,125 bits en las filas de 896 y 2,06 en `ffn_down`).
+
+**La fórmula.** Redondear cada grupo al punto más cercano minimiza
+`‖w − ŵ‖²`, pero lo que importa es la salida de la capa, `e·H·eᵀ` con
+`e = w − ŵ` y `H = XᵀX` sobre entradas reales. Con el Cholesky `H = M Mᵀ`:
+
+```text
+e H eᵀ = ‖e M‖²,      (e M)_j = Σ_{i ≥ j} e_i · M_ij
+```
+
+Yendo de la última columna a la primera, cuando le toca al grupo `B` ya se
+conocen todos los errores que lo afectan (`acc_B`), y lo mejor que puede
+hacer es anularlos: `ŵ_B = E8(w_B + c_B)` con `c_B · M_BB = acc_B`. Es la
+idea de GPTQ y del LDLQ de QuIP, escrita con el Cholesky de `H` y no con el de
+su inversa: no hace falta invertir nada. Las sumas a `acc` de cada bloque
+hecho van de una vez por la sgemm. Todo en `src/lattice.rs`, con un Cholesky
+por bloques de 64 en paralelo; `forward_observado` deja ver la entrada de
+cada matriz sin tocar el camino normal.
+
+**Calibración.** El 0,5B original sobre 8 trozos de 512 tokens (el Quijote en
+seis lugares, el README y código): `XᵀX` de cada entrada, en el espacio
+girado. Ningún trozo es el texto de la KL ni la batería.
+
+**Resultados**, con las 168 matrices. La KL se mide sobre dos textos: el de
+siempre (fotosíntesis y stickers, 150 tokens, de otro tema que la
+calibración) y un tramo del Quijote que la calibración no toca (452 tokens,
+mismo estilo que parte de ella, así que favorece un poco a las variantes con
+Hessiana):
+
+| 0,5B | bits por peso | error de la salida (calibración) | KL fotosíntesis | KL Quijote aparte | KL de los dos |
+|---|---:|---:|---:|---:|---:|
+| Q3_K | 3,44 | — | **0,577** | **0,449** | **0,481** |
+| Q2_K | 2,63 | — | 2,861 | 2,083 | 2,277 |
+| E8 girado | ~2,1 | 0,064 | 3,473 | 2,820 | 2,983 |
+| E8 + Hessiana (`e8h`) | ~2,1 | 0,0186 | 1,479 | 0,736 | 0,921 |
+| … secuencial (`e8hs`) | ~2,1 | 0,0168 | 1,464 | 0,699 | 0,890 |
+| … en la métrica (`e8hm`) | ~2,1 | 0,0172 | 1,192 | 0,691 | 0,816 |
+| **… las dos (`e8hsm`)** | **~2,1** | **0,0160** | **1,196** | **0,605** | **0,752** |
+
+Las tres fórmulas, una sobre otra:
+
+1. **La Hessiana** compensa el error de cada grupo en los que faltan. Baja el
+   error de la salida entre 50% y 92% según la matriz (más en la salida de
+   la atención y en `ffn_down`, menos en gate y up), y la KL de 2,98 a 0,92.
+2. **Secuencial**: cada capa se calibra con las anteriores ya cuantizadas
+   (`Modelo::sustituir`), así que compensa también el error que le llega.
+   Para eso las capas van en orden numérico y no en el del archivo (0, 1, 10,
+   11...: antes la capa 10 se calibraba antes de cuantizar la 2). Suma poco
+   solo, y más junto con la 3.
+3. **La métrica**: después de compensar, lo que queda de un grupo es
+   `d·G·dᵀ` con `G = M_BB·M_BBᵀ`, y no `‖d‖²`. Se parte del punto más cercano
+   y se pasa a un vecino `q + r` (`r`, una de las 240 raíces de E8) mientras
+   baje `−2·r·(G·d) + r·G·r`; `r·G·r` no depende de la fila y se calcula una
+   vez por grupo de columnas (`lattice::Metrica`). Es lo que más suma en el
+   texto de otro tema: de 1,48 a 1,19.
+
+Juntas, **con un 20% menos de bits que Q2_K, un tercio de su KL** (0,75
+contra 2,28). No alcanza a Q3_K (0,48), que tiene 1,3 bits más por peso.
+
+- Más calibración no ayuda: con 9.728 tokens en vez de 4.096, `e8h` da 1,53
+  contra 1,48 en el texto de siempre, dentro del ruido. El límite no es la
+  calibración.
+- La batería no distingue: con todas las matrices a ~2 bits el 0,5B saca 0 o
+  1 de 15 con cualquier esquema y repite palabras. A este tamaño lo que mide
+  es la KL.
+- Lo justo: Q2_K acá va sin matriz de importancia, y llama.cpp con `imatrix`
+  también usa estadísticas de las entradas (solo la diagonal de `H`). La
+  comparación completa pide los k-quants con la misma Hessiana.
+
+**Lo siguiente.** El 3B en F16 (§43: la batería distingue, y E8 pierde); los
+k-quants con la misma Hessiana, para la comparación justa; y el kernel.
+
+## 43. E8 en el 3B: la KL baja y las respuestas no
+
+**El modelo.** Qwen2.5-3B-Instruct en F16, que viene partido en dos con
+gguf-split; `examples/merge_gguf.rs` lo une en uno (435 tensores, 6,8 GB) sin
+tocar los bytes. Entran 252 matrices (36 capas × 7), todas con bloques de 256.
+
+**Lo que hubo que cambiar para que entrara en 16 GB.**
+
+- **La calibración va de a una capa.** Antes cada capa se calibraba pasando
+  los trozos por el modelo entero hasta ella, así que la capa 35 costaba 35
+  pasadas. Ahora los estados (el residuo de cada trozo antes de la capa que
+  toca) se guardan y se pasan capa por capa con `Modelo::embeber` y
+  `Modelo::pasar_capa`. Hay una sola capa cuantizada en memoria a la vez. En
+  el 0,5B, el mismo resultado al último decimal (KL 0,7520) en 458 s en vez
+  de 982. En el 3B, `e8hsm` tardó 2 h 10 min.
+- **La KL va de a un modelo.** `measure_lattice kl` alternaba token por token
+  entre el original y el cuantizado. Con dos de 6,8 GB no entran a la par, y
+  cada token volvía a leer los dos del disco: 150 tokens en 4 horas. Ahora el
+  original corre una vez, sus log-probabilidades quedan en memoria (~360 MB),
+  y después cada variante sola. Las tres variantes en 28 minutos.
+
+**Resultados.** Misma calibración que en el 0,5B (8 trozos de 512 tokens), y
+el error medio de la salida bajó de 0,061 a 0,0138 con la Hessiana.
+
+| 3B | bits por peso | KL fotosíntesis | KL Quijote aparte | KL de los dos | batería |
+|---|---:|---:|---:|---:|---:|
+| F16 | 16 | — | — | — | **11/15** |
+| Q3_K | 3,44 | **0,172** | **0,214** | **0,204** | 7/15 |
+| Q2_K | 2,63 | 0,800 | 0,943 | 0,907 | 7/15 |
+| E8 + Hessiana, secuencial, métrica (`e8hsm`) | 2,06 | 1,136 | 0,496 | 0,655 | **1/15** |
+
+**Lo que dice, y lo que no.** La KL de los dos textos dice que `e8hsm` le
+gana a Q2_K (0,66 contra 0,91). La batería dice lo contrario: 1 de 15 contra
+7, con respuestas que suman mal («17 + 25 = 40»), inventan y se van de tema.
+Las dos cosas se explican juntas:
+
+1. **La KL a favor sale del Quijote.** La calibración tiene seis tramos del
+   Quijote, y el texto «aparte» es otro tramo del mismo libro, con el mismo
+   estilo. Ahí `e8hsm` está a la mitad de Q2_K (0,50 contra 0,94). En el texto
+   de otro tema está **peor** que Q2_K (1,14 contra 0,80). La Hessiana
+   compensa el error en las direcciones que la calibración usa, y en las que
+   no usa lo deja como esté. En el 0,5B la §42 ya avisaba que el Quijote
+   «favorece un poco». En el 3B favorece mucho.
+2. **La batería es otro reparto.** Preguntas con la plantilla de chat,
+   cuentas y respuestas cortas, y nada de eso está en la calibración.
+3. **La KL mide un paso.** Cada token se predice con el texto correcto
+   delante. Al generar, el error de un token entra en el siguiente, y a 2
+   bits eso se acumula.
+
+**Conclusión.** A 2,06 bits, `e8hsm` **no sirve todavía en el 3B**: Q2_K, con
+0,6 bits más y sin calibración, sostiene 7 respuestas y E8 una. Lo de la §42
+(«un tercio de la KL de Q2_K») vale para el 0,5B y para texto parecido a la
+calibración, no en general. Para la KL de acá en adelante cuenta sobre todo el
+texto de otro tema, y la batería decide.
+
+**Lo siguiente**, en este orden:
+
+1. **Calibración variada y en formato de chat**: conversaciones con la
+   plantilla, cuentas, código y varios idiomas, y ninguna pregunta de la
+   batería. Es lo más barato y apunta a la causa 1 y 2.
+2. **E8 residual a ~3 bits**: un segundo E8 sobre lo que deja el primero, para
+   compararlo con Q3_K, que en el 3B pierde 4 respuestas de 11 (y a veces
+   contesta en portugués).
+3. **Los k-quants con la misma Hessiana**, para la comparación justa.
+
+## 44. Calibrar con chat: de 1/15 a 5/15
+
+**La idea.** La §43 encontró que la Hessiana compensa el error en las
+direcciones que la calibración usa, y que la calibración era prosa (Quijote,
+README, código), sin una sola conversación. La batería pregunta con la
+plantilla de chat. Así que el modelo arma su propia calibración: el 3B en F16
+contesta 48 preguntas variadas (`measure_lattice conversar`, lista en
+`CONVERSACIONES`), con la plantilla, a temperatura 0,7 y semilla fija.
+
+- Cuentas, formato pedido (JSON, listas, una línea, mayúsculas), código
+  (Python, Rust, SQL), conocimiento, razonamiento, charla, escritura y
+  traducción, en español, inglés y portugués.
+- **Ninguna pregunta es de la batería ni se le parece de cerca**: si la
+  calibración contuviera las preguntas, el acierto no diría nada.
+- 6.287 tokens generados, 8.245 con la plantilla, en 47 minutos.
+  `modelos/corpus/chat-3b.txt`, que se usa con `COSXAMIX_CHAT`: la mitad de
+  los trozos sale de ahí y la otra mitad del texto de antes.
+
+**Resultados**, con 12 trozos de 512 (6 de chat y 6 de texto):
+
+| 3B | bits por peso | KL fotosíntesis | KL Quijote aparte | KL de los dos | batería |
+|---|---:|---:|---:|---:|---:|
+| F16 | 16 | — | — | — | **11/15** |
+| Q3_K | 3,44 | **0,172** | **0,214** | **0,204** | 7/15 |
+| Q2_K | 2,63 | 0,800 | 0,943 | 0,907 | 7/15 |
+| `e8hsm`, calibrado con prosa (§43) | 2,06 | 1,136 | 0,496 | 0,655 | 1/15 |
+| **`e8hsm`, calibrado con chat** | **2,06** | **0,787** | **0,492** | **0,565** | **5/15** |
+
+- **La KL del texto de otro tema baja un 31%** (1,14 a 0,79) y queda, por
+  primera vez, por debajo de Q2_K (0,80) con 0,57 bits menos por peso. La del
+  Quijote no se mueve (0,50 a 0,49): la mitad de texto que quedó alcanza.
+- **La batería sube de 1 a 5 de 15.** Ya suma bien («17 + 25 = 42»), contesta
+  sí o no cuando se le pide y razona la carrera. Todavía falla en
+  conocimiento (Australia, 1969, 206) y en la negación.
+- El error medio de la salida es mayor (0,0163 contra 0,0138), pero no se
+  puede comparar: cada uno se mide sobre su propia calibración, y el chat es
+  más variado que la prosa, así que cuesta más compensarlo.
+- Una salvedad: además del contenido cambió la cantidad (12 trozos contra
+  8). En el 0,5B, más trozos del mismo texto no ayudaron (§42), así que la
+  mejora se atribuye al chat, pero no quedó aislada.
+- Con la máquina libre, `e8hsm` del 3B tarda **58 minutos**. Las 2 h 10 min
+  de la §43 fueron con GNATprove de otro proyecto corriendo a la par.
+
+**Dónde queda.** Con la calibración correcta E8 a 2,06 bits ya le gana a
+Q2_K en la KL de otro tema, pero no en la batería (5 contra 7). Falta poco y
+falta algo que la calibración sola no da.
+
+**Lo siguiente:**
+
+1. **E8 residual a ~3 bits** contra Q3_K: es el formato que usaría el bot, y
+   Q3_K pierde 4 de 11 respuestas en el 3B.
+2. **Los k-quants con la misma Hessiana**, para saber cuánto de la mejora es
+   E8 y cuánto es la calibración.
+3. Más conversaciones generadas y más trozos, cuando haya tiempo de máquina.
+
+## 45. Compilar para probar: 5 segundos en vez de 29
+
+El perfil `release` tiene `lto = true` y `codegen-units = 1`: LLVM optimiza
+el programa entero de una vez y en un hilo. Es lo que se publica, pero en
+cada prueba se pagaba casi medio minuto. El perfil **`probar`** hereda de
+`release` sin LTO, con 16 unidades en paralelo y compilación incremental:
+
+```text
+cargo build --profile probar --example measure_lattice
+```
+
+Recompilar `measure_lattice` tras tocar una línea, con la máquina libre:
+
+| perfil | tras tocar `src/lattice.rs` | tras tocar el ejemplo |
+|---|---:|---:|
+| `release` | 29,2 s | 29,1 s |
+| `probar` | **5,2 s** | **5,2 s** |
+
+Y lo que importa, que corra igual: la KL del 0,5B (602 tokens, dos modelos en
+F16), alternando los dos binarios, da el mismo resultado al último decimal en
+**88,8 s con `release` y 89,0 s con `probar`**. La primera pasada de
+`release` tardó 142 s porque los modelos todavía no estaban en la caché del
+disco, y no cuenta.
+
+Lo medido es el camino de F16. Los kernels de los k-quants no pasaron por
+esta prueba, y por eso el binario que se publica sigue saliendo de `release`.
+Para medir velocidad del motor, también `release`.
+
+Free Pascal compila más rápido todavía porque hace una pasada y optimiza
+poco. Rust tiene además que generar una copia por cada tipo concreto y pasar
+todo por LLVM. Lo que se puede ganar sin tocar el código ya está ganado. Lo
+que sigue, si hace falta, es un enlazador más rápido (`rust-lld`), sin medir
+todavía.
+
+## 46. E8 residual: la inteligencia del F16 con 4,125 bits
+
+**La meta cambió.** A 2 bits E8 llega a 5/15 contra 11/15 del F16 (§44).
+Ganarle a Q2_K no sirve si el modelo pierde la mitad de lo que sabe: lo que
+se busca es **la inteligencia del F16 con la menor cantidad de bits**.
+
+**La fórmula.** Cada grupo de 8 pesos es la suma de dos puntos de E8, cada
+uno con su escala por bloque:
+
+```text
+ŵ = s₁ · q₁ + s₂ · q₂,      q₁ = E8(t / s₁),   q₂ = E8_bola(t − s₁·q₁) / s₂
+```
+
+con `t` el objetivo ya compensado por la Hessiana (§42). Las dos etapas van
+en la métrica de la Hessiana, y `s₂` se elige sobre lo que deja la primera
+de los objetivos del bloque. Dos tamaños para la segunda etapa
+(`lattice::e8_con_hessiana`, argumento `residuo`):
+
+- **En las raíces** (`e8r3hsm`): el cero y las 240 raíces, norma² ≤ 2, 241
+  puntos en 8 bits. 16 + 8 bits por grupo más dos escalas f16 por bloque
+  de 256: **3,125 bits por peso**. El punto más cercano es exacto y sin
+  recorrer las 241: `‖x − r‖² = ‖x‖² − 2·x·r + 2`, gana la raíz de mayor
+  `x·r` y solo si pasa de 1 le gana al cero; entre las `±eᵢ ± eⱼ` la mayor
+  toma las dos coordenadas de más `|x|`, y entre las `(±½)⁸`, los signos de
+  `x` con el de menor `|x|` dado vuelta si los negativos quedan impares
+  (`lattice::raiz_mas_cercana`; un test la compara con la búsqueda en 2.000
+  casos).
+- **Doble** (`e8r4hsm`): la segunda etapa en la bola grande, 16 + 16 bits:
+  **4,125 bits por peso**.
+
+**0,5B** (calibración de prosa, 8 trozos):
+
+| 0,5B | bits por peso | error de la salida | KL fotosíntesis | KL Quijote aparte | KL de los dos |
+|---|---:|---:|---:|---:|---:|
+| Q3_K | 3,44 | — | 0,577 | 0,449 | 0,481 |
+| **E8 residual en las raíces** | **3,125** | 0,0051 | **0,318** | **0,174** | **0,210** |
+| Q4_K | 4,5 | — | 0,111 | 0,104 | 0,106 |
+| **E8 residual doble** | **4,125** | 0,0015 | **0,090** | **0,055** | **0,064** |
+
+**3B** (calibración con chat de la §44, 12 trozos), contra el F16:
+
+| 3B | bits por peso | error de la salida | KL fotosíntesis | KL Quijote aparte | KL de los dos | batería |
+|---|---:|---:|---:|---:|---:|---:|
+| F16 | 16 | — | — | — | — | **11/15** |
+| Q2_K | 2,63 | — | 0,800 | 0,943 | 0,907 | 7/15 |
+| E8 en una etapa (§44) | 2,06 | 0,0163 | 0,787 | 0,492 | 0,565 | 5/15 |
+| Q3_K | 3,44 | — | 0,172 | 0,214 | 0,204 | 7/15 |
+| **E8 residual en las raíces** | **3,125** | 0,0049 | **0,143** | **0,145** | **0,144** | **9/15** |
+| Q4_K | 4,5 | — | **0,026** | **0,045** | **0,040** | 10/15 |
+| **E8 residual doble** | **4,125** | 0,0015 | 0,036 | 0,046 | 0,043 | **11/15** |
+
+- **A ~3 bits, E8 residual le gana a Q3_K en todo**: 9% menos bits, 29% menos
+  KL y **9 respuestas contra 7**.
+- **A ~4 bits, E8 residual doble saca lo mismo que el F16, 11/15**, con 8%
+  menos bits que Q4_K, que saca 10. En KL empatan (0,043 contra 0,040), y en
+  el texto de otro tema Q4_K está algo mejor (0,026 contra 0,036): en el 3B a
+  4 bits la ventaja de E8 es de bits, no de KL.
+- No son las mismas respuestas del F16: el F16 falla los lápices, el tren,
+  la cuenta de 100 − 37 y el animal; E8 doble falla los lápices, el tren, la
+  cuenta y el barco, y acierta el animal. 15 preguntas tienen ruido de una o
+  dos; «igual al F16» quiere decir que no se ve pérdida con esta batería.
+- Los k-quants van **sin** Hessiana ni `imatrix`. Con ella también mejoran, y
+  la comparación justa queda pendiente.
+- Tiempo, con la máquina libre: `e8r3hsm` 2 h 1 min y `e8r4hsm` 1 h 45 min
+  en el 3B (la métrica corre en las dos etapas); 6 a 7 min en el 0,5B.
+
+**Lo que significa.** Q4_K_M, el formato del bot hoy, anda en ~4,8 bits por
+peso. E8 residual doble a 4,125 sería un **14% menos de disco y de RAM**, y
+como el decode va al ritmo de la RAM, hasta un 14% más rápido, sin perder
+respuestas. Para eso falta el kernel: hoy esto es una simulación (los pesos
+vuelven a F16), y el kernel de E8 tiene que leer dos índices de 16 bits por
+grupo y sumar dos puntos sin perder lo que se gana en bytes.
+
+**Lo siguiente:**
+
+1. **El kernel de E8 residual**, con el formato en el GGUF (dos índices por
+   grupo, dos escalas por bloque), y medir velocidad contra Q4_K.
+2. **Los k-quants con la misma Hessiana**, para la comparación justa.
+3. Una segunda etapa intermedia (la bola de norma² ≤ 4, 2.401 puntos en 12
+   bits: 3,625 bits por peso) para ver si llega a 11/15 con menos.
+
+## 47. El kernel de E8: lee a la mitad de velocidad que Q4_K
+
+**La pregunta.** E8 residual doble son 4 bytes por grupo de 8 pesos contra
+los 4,5 de Q4_K. Si el decode va al ritmo de la RAM, eso es un 8% más
+rápido, pero solo si armar los dos puntos de cada grupo cuesta menos que
+leer esos bytes. `examples/measure_e8_kernel.rs` lo mide en la forma más
+grande del 3B (2048 → 11008), con pesos al azar del tamaño de verdad, en el
+decode (una fila de entrada), con la máquina libre:
+
+Dos mediciones: en caliente (una matriz, 12,7 MB, que se queda casi entera
+en los 12 MB de L3) y en frío (`COSXAMIX_FRIO=1`: ocho matrices distintas
+seguidas, 100 MB, así que los pesos vienen de la RAM como en el decode de
+verdad). La de frío es la que cuenta:
+
+| kernel | caliente, ms | frío, ms | frío, GB/s | contra Q4_K en frío |
+|---|---:|---:|---:|---:|
+| Q4_K (`matmul_i8_fusionado`, el del motor) | **0,37** | **0,45** | 28,0 | 1 |
+| E8 doble en f32, diccionario entero (455 KB) | 1,19 | 1,15 | 10,1 | 0,39x |
+| E8 doble en f32, índices al azar | 1,28 | 1,23 | — | 0,37x |
+| E8 doble en f32, patrón (9 bits, 4 KB en L1) y signos | 1,05 | 0,92 | — | 0,49x |
+| E8 doble en enteros (`vpsignb` + `vpmaddubsw`) | 0,85 | 0,93 | 12,5 | 0,48x |
+
+- **El diccionario no es el problema.** Con todo en L1 (patrón y signos)
+  da casi lo mismo que con los 455 KB, que no entran en los 256 KB de L2. Y
+  los índices de verdad no se concentran cerca del origen (el 4% cae en los
+  241 puntos más cortos), así que tampoco ayudan a la caché.
+- **El problema es armar los puntos.** Q4_K saca 32 pesos de 16 bytes
+  contiguos con dos instrucciones. E8 tiene que traer, por cada 32 pesos y
+  cada etapa, cuatro puntos de 8 bytes de cuatro lugares distintos y
+  juntarlos en un registro. En f32 además los convierte uno por uno.
+- **En enteros** la entrada girada va en i8 con una escala por bloque de
+  256, el signo de la entrada pasa a los pesos con `vpsignb`, y los
+  productos suman en i16 todo el bloque (8 tramos de a lo sumo 1.524, entran)
+  antes de pasar a f32. Gana 1,24x sobre la de f32 en frío. El error que
+  agrega la entrada en i8 es 0,7% de la salida, del orden del de Q4_K, que
+  también la pasa a i8.
+- Una primera versión de la medición en frío dividía los bytes por las ocho
+  matrices pero no los tiempos, y daba Q4_K a 3,3 GB/s. Corregido: 28 GB/s,
+  lo que da la RAM (§33).
+
+**Conclusión.** Con el mejor de los dos, E8 residual ganaría un 8% en bytes
+y leería a la mitad de velocidad que Q4_K en el decode. No se integra al formato hasta que el
+kernel no pierda contra Q4_K. Caminos, del más barato al más caro:
+
+1. ~~El kernel en enteros~~: hecho, 0,48x. No alcanza solo.
+2. **Tablas por grupo** (la idea de LUT-GEMM): con la segunda etapa en las
+   raíces (`e8r3`), los 241 productos `x·r` de cada grupo de la entrada se
+   calculan una vez por matmul y cada fila los lee con un índice. Para la
+   primera etapa haría falta un diccionario que se parta en mitades de 4.
+3. **Donde el armado se reparte**: el prefill y la decodificación
+   especulativa, que verifican varios tokens con los mismos pesos. Ahí cada
+   punto armado sirve para muchas filas.
+
+## 48. La especulativa, otra vez: verificar ya es barato, falta un borrador barato
+
+ROADMAP §5 dejó dos condiciones para volver a la especulativa, y pidió
+medirlas antes de escribir código. Las dos mitades de la cuenta, con el 3B
+en Q3_K_M (el del bot) y la máquina libre:
+
+**Cuánto cuesta verificar** (`examples/measure_verify_cost.rs`: el forward
+de K tokens nuevos con 200 en caché, mediana de 9):
+
+| K posiciones | ms | contra 1 | aceptación para empatar con K−1 borradores gratis |
+|---:|---:|---:|---:|
+| 1 | 69,7 | 1,00x | — |
+| 2 | 89,7 | 1,29x | 29% |
+| 3 | 111,5 | 1,60x | 42% |
+| 4 | 135,5 | 1,94x | 52% |
+| 5 | 215,2 | 3,09x | 76% |
+| 6 | 242,5 | 3,48x | 77% |
+| 8 | 292,4 | 4,20x | 80% |
+
+La estimación de la §5 (verificar 4 cuesta «al menos ~1,5 tokens», y con el
+borrador ~2,5-2,7) era pesimista en lo primero y la medición la mejora: 4
+posiciones cuestan 1,94. El salto de 4 a 5 es `matmul_auto`: en Q3_K el
+kernel fusionado va hasta 4 filas, y de 5 en adelante el camino general.
+Falta medir la capa de salida en las K posiciones, que verificar necesita y
+`forward` no hace.
+
+**Cuánto acierta un borrador** (`examples/measure_draft_acceptance.rs`, sobre
+las 6.380 posiciones de las respuestas de las 48 conversaciones de la §44;
+acertar es coincidir con el máximo de los logits del 3B):
+
+| borrador | encuentra | acierta cuando encuentra | acierta en total | costo por token |
+|---|---:|---:|---:|---:|
+| n-gramas del mismo texto (3 tokens, si no 2) | 29% | 57% | 16% | ~0 |
+| Qwen2.5-0.5B Q4_K_M | 100% | 76% | **76%** | 40,3 ms = **0,58** del 3B |
+
+- **El 0,5B acierta mucho más que lo que decía la §10** (28-50%): aquello se
+  midió contra el texto muestreado, y lo que importa con verificación voraz
+  es el máximo del grande.
+- **Pero cuesta demasiado.** Un token del 0,5B son 40 ms contra 70 del 3B: 6
+  veces menos parámetros y solo 1,7 veces más rápido. El 0,5B no va al ritmo
+  de la RAM (0,4 GB en 40 ms son 10 GB/s): pesan el sincronizar los hilos
+  en matrices chicas y la capa de salida de 151.936 tokens, el 27% de sus
+  parámetros.
+
+**La cuenta** (aceptación independiente por token, `a`; cada ronda avanza
+`(1 − a^(K+1)) / (1 − a)` y cuesta `K · borrador + verificar(K + 1)`):
+
+| borrador | K | avance | costo | velocidad |
+|---|---:|---:|---:|---:|
+| 0,5B (a = 0,76, 0,58) | 1 | 1,76 | 1,87 | **0,94x** |
+| 0,5B | 2 | 2,34 | 2,76 | 0,85x |
+| n-gramas, solo cuando encuentran (29%, a = 0,57) | 1 | — | — | ~1,05x en total |
+| uno que cueste 0,10 y acierte el 76% | 1 | 1,76 | 1,39 | 1,27x |
+| uno que cueste 0,10 y acierte el 76% | 2 | 2,34 | 1,80 | **1,30x** |
+| uno que cueste 0,05 y acierte el 60% | 2 | 1,96 | 1,70 | 1,15x |
+
+**Conclusión.** Verificar ya no es el problema. El 0,5B como borrador pierde
+(0,94x), los n-gramas solos dan ~5%, y lo que haría ganar 1,3x es un
+borrador que cueste **un décimo** del 3B y acierte como el 0,5B. Eso es
+crear uno:
+
+1. **Un daiss borrador con el vocabulario de Qwen**, entrenado sobre lo que
+   escribe el 3B (destilación: aprender su máximo, no el texto). Chico y
+   con pocas capas. El riesgo es la capa de salida: 151.936 × 512 son 78 M
+   de parámetros solo ahí. Por eso:
+2. **Salida recortada**: el borrador solo propone entre los ~8.000 tokens que
+   el 3B usa en las conversaciones (cuando el 3B elige otro, el borrador
+   falla y la verificación lo corrige, sin error).
+3. Antes, lo barato: **el 0,5B con la salida recortada** a esos tokens, para
+   saber cuánto del costo se va ahí; y subir el tope del fusionado de Q3_K de
+   4 filas, que haría K = 5 a 8 más baratos.
+
+## 49. Q5_0 y Q8_0 fusionados: el 0,5B al doble, y la salida no se recorta
+
+El paso 3 de la §48 era medir cuánto del token del 0,5B se va en la capa de
+salida (`examples/measure_output_cost.rs`). Se va poco: **6,4 de 43,2 ms, el
+15%**. Recortada a 8.000 filas, el token quedaba en 0,86x: no alcanzaba.
+
+Lo que sí explicaba el costo apareció al pasar el 0,5B por
+`examples/measure_decode.rs`. **Casi todas sus matrices están en Q5_0**: su
+ancho, 896, no es múltiplo de 256, así que el Q4_K_M de llama.cpp no puede
+usar k-quants y cae a Q5_0. Y Q5_0 no tenía kernel fusionado: iba por el
+camino con buffer, que desempaqueta cada fila a `i8` antes de multiplicar.
+
+| formato | matrices | MB | antes | ahora |
+|---|---:|---:|---:|---:|
+| Q5_0 896→4864 (gate, up) | 48 | 144 | 30,8 ms, 4,7 GB/s | **7,8 ms, 18,4 GB/s** |
+| Q5_0 896→896 (q, salida de atención) | 48 | 26 | 7,6 ms, 3,5 GB/s | 2,8 ms, 9,5 GB/s |
+| Q8_0 salida | 1 | 145 | 7,1 ms, 20,4 GB/s | 5,7 ms, 25,3 GB/s |
+| **un forward de un token** | | | **41,6 ms** | **20,1 ms (2,07x)** |
+
+Los kernels (`kernels::dot_q5_0_i8` y `dot_q8_0_i8`, con referencia escalar
+y AVX2) van de a bloques de 32, como la entrada:
+
+- **Q5_0**: los 16 bytes de nibbles a un registro —bajos en la mitad baja,
+  altos en la alta, que es el orden de los valores—; los 32 bits de `qh`
+  repartidos a un byte por valor con un `vpshufb` y una máscara
+  `1, 2, 4… 128`; `vpmaddubsw` sobre `u` de 0 a 31, sin signo, y el −16
+  afuera con la suma de la entrada.
+- **Q8_0**: `vpmaddubsw` sobre `|w|` con el signo de `w` pasado a la entrada.
+
+Dan lo mismo que el camino con buffer (test con el ancho 896, una y tres
+filas). `COSXAMIX_SIN_Q50_FUSIONADO` los apaga para comparar. Valen para
+todo lo que esté en Q8_0 o Q5_0: los daiss en Q8_0 también. El 3B, el 1,5B
+y Qwen3-4B tienen anchos múltiplos de 256 y no cambian.
+
+**La salida recortada, ahora sí medida del todo.** Con el cuerpo al doble,
+la salida pasó a ser el 29% del token, y recortarla baja el costo. Pero
+también baja lo que acierta: si el 3B elige un token de afuera, el borrador
+falla. Sobre las mismas 6.380 posiciones de la §48:
+
+| filas de la salida | token del 0,5B | contra el 3B | acierta | velocidad, K = 1 | K = 2 |
+|---:|---:|---:|---:|---:|---:|
+| 8.000 | 15,1 ms | 0,22 | 57,7% | 1,05x | 0,94x |
+| 16.000 | 15,3 ms | 0,22 | 62,6% | 1,08x | 0,99x |
+| 32.000 | 15,9 ms | 0,23 | 66,7% | 1,10x | 1,03x |
+| 64.000 | 17,2 ms | 0,25 | 72,4% | 1,12x | 1,07x |
+| 151.936 (entera) | 20,6 ms | 0,30 | 75,5% | **1,11x** | 1,06x |
+
+(Recortar es quedarse con los primeros N ids: en el BPE de Qwen siguen el
+orden de las fusiones. Las respuestas del 3B tienen el 29% de sus tokens por
+encima de 8.000.) **El recorte no paga**: lo que ahorra en costo lo pierde
+en aciertos. Lo que cambió el resultado fue el kernel: **el 0,5B entero
+como borrador pasó de 0,94x a 1,11x** en la cuenta.
+
+**Lo que queda.** Ahora el costo de la ronda lo pone la verificación:
+verificar 2 posiciones cuesta 1,29 tokens del 3B, y con K = 1 eso es el 81%
+de la ronda. Una cuenta no es una medición: falta escribir la especulativa
+con K = 1 y el 0,5B, y medirla de punta a punta. Y para pasar de 1,1x, que
+verificar 2 cueste menos (el 3B en Q3_K no está limitado por la RAM con 2
+filas) o un borrador que acierte como el 0,5B y cueste menos: el daiss
+destilado del 3B sigue en pie, sin recortar la salida.
+
+## 50. La especulativa, escrita y medida: exacta, y 1,03x
+
+`Modelo::generar_especulativo` (en voraz): el borrador propone `k` tokens y
+el modelo los verifica en **un** forward de `k + 1` posiciones
+(`Modelo::forward_ultimos`, que devuelve los logits de las últimas `n`). Se
+acepta el prefijo que coincide con su máximo, más el token que él elige
+donde deja de coincidir, y las dos cachés se recortan a lo confirmado. El
+borrador decide cuántos tokens se confirman por forward, nunca cuáles: la
+respuesta tiene que ser la del voraz, token por token.
+
+`examples/measure_speculative.rs`: 12 prompts nuevos (es, en, pt; no los de
+la calibración), hasta 128 tokens, el 3B Q3_K_M solo y con el 0,5B Q4_K_M
+de borrador, alternados prompt por prompt, con la máquina libre.
+
+**La primera corrida dio 1,00x.** Por partes, con `k = 1`: el borrador 29,9
+ms por ronda y verificar 94. Las dos cosas tenían la misma causa: el
+fusionado desempaquetaba cada fila de pesos **una vez por fila de entrada**,
+así que 2 tokens pagaban el doble de desempaquetado para los mismos bytes.
+Medido con `measure_verify_cost` (ahora con `COSXAMIX_TODAS=1`, la capa de
+salida en todas las posiciones, que es lo que verificar pide):
+
+| posiciones | 3B antes | 3B con varias filas | 0,5B antes | 0,5B con varias filas |
+|---:|---:|---:|---:|---:|
+| 2 | 1,34x | **1,20x** | 1,47x | 1,42x |
+| 3 | 1,62x | 1,40x | 2,20x | 1,63x |
+| 4 | 1,96x | 1,63x | 2,50x | 1,83x |
+| 5 | 3,25x | 2,07x | 3,85x | — |
+| 8 | 4,41x | 2,96x | — | — |
+
+Los kernels de varias filas (`kernels::dot_varias_i8`: Q3_K, Q6_K, Q5_0 y
+Q8_0 en AVX2, de a 4 entradas) desempaquetan cada grupo una vez y lo
+multiplican contra todas. Con ellos el fusionado gana hasta 8 filas en esos
+formatos (antes, hasta 4): 5 posiciones del 3B bajan de 238 a 145 ms.
+`COSXAMIX_SIN_VARIAS_FILAS` los apaga; `COSXAMIX_TOPE_FUSION` mueve el tope.
+
+**Tienen que dar lo mismo bit a bit.** La primera versión sumaba con un
+acumulador por fila y el de una fila alterna dos: los logits se movían en la
+sexta cifra y, donde los dos primeros casi empatan, la especulativa elegía
+otro token que el voraz — **27 de 36 respuestas distintas**, desde el token
+12 al 68. Con el mismo orden de sumas, 0 de 36, y el test lo exige con
+`assert_eq!`.
+
+**El resultado**, con la salida idéntica en las 36 corridas:
+
+| | tok/s | contra el 3B solo | acepta | borrador por ronda | verificar por ronda |
+|---|---:|---:|---:|---:|---:|
+| 3B solo | 12,99 | 1,00x | — | — | — |
+| k = 1 | 13,39 | **1,03x** | 69,8% | 26,9 ms | 87,0 ms |
+| k = 2 | 13,22 | 1,02x | 59,9% | 46,1 ms | 103,5 ms |
+| k = 3 | 12,26 | 0,94x | 51,6% | 65,0 ms | 123,0 ms |
+
+(Los tok/s incluyen el prefill, unos 0,86 s por prompt en los dos.)
+
+La cuenta de la §49 daba 1,11x con la aceptación de las conversaciones
+(75,5%) y el borrador a 20 ms. En prompts nuevos acierta el 70%, y el
+borrador cuesta 26,9 ms por ronda porque cuando acepta todo —el 70% de las
+rondas— la siguiente le pasa 2 tokens, y 2 tokens del 0,5B cuestan 1,42x.
+
+**Conclusión.** Ya está escrita y es exacta, pero con el 0,5B el 3% no paga
+los ~400 MB de RAM que el borrador ocupa: **no se activa por defecto**. En
+esta máquina el 3B ya va cerca del techo de la RAM y verificar 2 posiciones
+cuesta 1,20, así que la palanca es el borrador: uno de 0,1 del costo que
+acierte el 70% daría 1,70 / 1,30 = **1,31x** con `k = 1`. Es el daiss
+destilado del 3B de la §48, ahora con la verificación hecha y medida.
+
+## 51. El borrador de n-gramas: 1,04x sin un byte más
+
+El daiss destilado de la §50 se dejó para después, con la cuenta hecha:
+con el vocabulario de Qwen, la capa de salida de entrenamiento son 151.936
+logits por posición —unos 500 GFLOP por paso de 16 × 128, del orden de 10 s
+en esta CPU—, y etiquetar texto con el 3B va a ~57 tok/s. Con unas horas,
+un modelo chico acertaría quizá el 40-50%: ~1,1x.
+
+Antes, lo que no cuesta nada: `Modelo::generar_con_ngramas`. Si el final del
+texto (3 tokens, si no 2) ya apareció antes —en el prompt o en lo
+generado—, se proponen los que lo siguieron (`forward::proponer_ngrama`) y
+se verifican como en la §50; si no, un token del voraz común. Sin otro
+modelo y sin RAM extra.
+
+`measure_speculative` con `COSXAMIX_BORRADOR=ngramas`, los 12 prompts de la
+§50 y 4 que piden reescribir un texto dado (corregir la ortografía, pasar
+código de JavaScript a Python, otro tono, una receta a lista):
+
+| k | tok/s | contra el 3B solo | acepta | rondas con borrador | tokens sin él |
+|---:|---:|---:|---:|---:|---:|
+| — | 11,38 | 1,00x | — | — | — |
+| 1 | 11,87 | **1,04x** | 51,2% | 211 | 1.344 |
+| 2 | 11,85 | 1,04x | 38,4% | 181 | 1.344 |
+| 3 | 11,69 | 1,03x | 30,3% | 167 | 1.344 |
+
+Por prompt, los de reescribir con `k = 1`: 1,12x, 1,06x, 1,13x y 1,09x (en
+una corrida anterior, igual). En las respuestas libres los n-gramas
+encuentran poco: el 13% de las posiciones.
+
+**Un borrador de 7 no era exacto.** Con `k = 7` (8 filas), 8 de 16
+respuestas se desviaron: las matrices Q5_K del Q3_K_M tienen el tope del
+fusionado en 4 filas y desde 5 iban al camino con buffer, que suma en otro
+orden. Hasta 4 filas todos los formatos van por el kernel de una fila (o el
+de varias, igual bit a bit), así que `forward::MAX_BORRADOR` es **3**, para
+los n-gramas y para el modelo borrador. Con 7 tampoco ganaba: 0,95x.
+
+**Lo que falta para el bot.** El motor genera con temperatura
+(`engine_own`, `Muestreador::nuevo(42, temperatura, 0.9)`), y esto es en
+voraz. La versión con muestreo acepta el token propuesto con su
+probabilidad `p` bajo la distribución ya con temperatura y top-p, y si lo
+rechaza muestrea del resto renormalizado: la distribución de la respuesta
+queda igual. Con un borrador de un token fijo es la regla de la
+especulativa con muestreo sin cambios. La ganancia esperada es del orden de
+esta, 4-5%, y más al reescribir.
+
+## 52. Los n-gramas en el motor, con muestreo
+
+El motor genera con temperatura y top-p (`engine_own`), y la §51 era en
+voraz. `Muestreador::elegir_con_borrador(logits, propuesto)` es la regla de
+la especulativa con muestreo para un borrador que propone un token fijo:
+sobre el mismo núcleo que usa `elegir`, se acepta el propuesto con su
+probabilidad `p`, y si se rechaza se muestrea del resto renormalizado. El
+propuesto sale con `p` y cualquier otro `x` con `(1 − p) · p(x) / (1 − p) =
+p(x)`: **la distribución de la respuesta es la de siempre**. El test
+`con_borrador_la_distribucion_no_cambia` lo comprueba con 40.000 muestras,
+proponiendo el más probable, uno del medio y uno fuera del núcleo. Las
+respuestas no son las mismas token a token —el azar se usa en otro orden—;
+en voraz, sí.
+
+`Modelo::continuar_con_ngramas` es lo de la §51 desde un prefill ya hecho
+(el motor lo hace con la caché de la sesión), parando en cualquiera de
+varios tokens (`fin_turno` y `eos`), y dejando la caché con lo que de verdad
+se devolvió si se corta a mitad de un borrador. El motor lo usa por defecto
+con un borrador de 1; `COSXAMIX_SIN_NGRAMAS` vuelve al bucle de a uno, y
+`COSXAMIX_VER_NGRAMAS` imprime cómo le fue al borrador en cada respuesta.
+
+**Con temperatura 0,7 y top-p 0,9** (`measure_speculative`,
+`COSXAMIX_TEMPERATURA=0.7`), los 16 prompts:
+
+| | tok/s | contra el 3B solo | acepta |
+|---|---:|---:|---:|
+| 3B solo | 11,83 | 1,00x | — |
+| k = 1 | 12,17 | **1,03x** | 53,5% |
+| k = 2 | 12,26 | 1,04x | 40,1% |
+
+En otra corrida sin el filtro de abajo, 1,04x con `k = 1`. **La batería del
+3B da las mismas 15 respuestas con y sin n-gramas** (11/15, en voraz).
+
+**Un 6% «más lento» que era la medición.** `measure_generation` dio 12,9
+tok/s con n-gramas contra 14,0 sin, tres veces alternado. Pero medía con
+«Hola.» —no con el prompt que se le pasaba— y restaba un pedido de 1 token a
+uno de 19 que termina solo: el bucle de a uno hacía un forward de más al
+parar por el máximo (el de 1 token) y el de n-gramas no, así que la resta no
+se cancelaba. Por token, 71,0 ms con n-gramas y 71,4 sin. Con el prompt de
+verdad («Explica la gravedad.», 96 tokens, los dos parando por el máximo;
+`COSXAMIX_PROMPT_VELOCIDAD`), 7,10 s con n-gramas contra 7,73 sin, en la
+mediana de tres.
+
+**Ese forward de más se sacó de todos lados.** `Modelo::generar` y el bucle
+del motor pasaban el último token por `forward` aunque sus logits no se
+usaran: ~70 ms por respuesta que llega al máximo, en el 3B. Ya no.
+
+**Un filtro, por si acaso.** Verificar cuesta ~1,25 tokens, así que un
+borrador que acierta menos del ~25% pierde. Cada propuesta se compara con el
+token que de verdad salió —se haya verificado o no: medir no cuesta nada, y
+con muestreo tiene la misma esperanza que la aceptación— y con un promedio
+móvil por respuesta bajo 0,35 (`forward::UMBRAL_NGRAMAS`) no se verifica.
+Por qué largo de n-grama no: en las 6.380 posiciones de la §48, el de 4
+acierta el 64%, el de 3 el 55% y el de 2 el 53%; cortar por largo tiraba
+propuestas buenas. El filtro no cambió el promedio (1,03x contra 1,04x,
+dentro del ruido) y cierra las respuestas sin repeticiones.
+
+## 53. El caché de claves y valores en Q8_0
+
+El caché iba en f16: 36 KB por token en el 3B (36 capas, 2 cabezas de kv de
+128), 144 en Qwen3-4B. Con muchas sesiones abiertas es lo que crece. Ahora
+puede ir en **Q8_0**, el formato de GGML que el proyecto ya lee y escribe:
+cada fila de una cabeza en bloques de 32 valores en `i8` con una escala en
+f16, 34 bytes contra 64. El decode lo lee directo a registros
+(`ops::atencion_kv`, con claves y valores cada uno en su formato); el
+prefill lo descuantiza a f32 una vez por capa, como hacía con f16.
+`COSXAMIX_KV` elige: `f16`, `q8v` (solo los valores) o `q8`.
+
+`examples/measure_kv_cache.rs`: tres cachés avanzan juntas sobre las
+conversaciones de la §44 —64 tokens de una vez, como el prefill de un
+system, y después de a 8, el camino del decode— y en cada posición se mide
+la KL contra la de f16.
+
+**Las claves, no los valores.** Primera medición, sin nada más:
+
+| modelo (cabezas de kv) | valores en Q8_0 | claves y valores en Q8_0 |
+|---|---:|---:|
+| 0,5B (2 de 64) | KL 0,0011 | **0,0255**, máximo igual en el 95,5% |
+| 1,5B (2 de 128) | 0,0006 | 0,0079 |
+| 3B (2 de 128) | 0,0012 | 0,0021 |
+| Qwen3-4B (8 de 128) | 0,0008 | 0,0020 |
+
+Los valores van bien en todos; las claves, según el modelo, y no por el
+tamaño de la cabeza (el 1,5B tiene las de 128 y pierde). Lo conocido: unos
+pocos **canales** de las claves son mucho más grandes que el resto, y en un
+bloque de 32 le quitan precisión a los otros.
+
+**La fórmula: equilibrar las claves por canal.** Para cualquier escala por
+canal `s`, `q · k = (q ⊙ s) · (k / s)`. El caché guarda `k / s` —con los
+canales en el mismo rango antes de cuantizar— y la atención multiplica `q`
+por `s` antes de leerlo: el producto es el mismo, solo cambia dónde cae el
+error de redondear. `s` es el máximo de cada canal en el primer prefill, y
+queda fijo; RoPE gira juntos los canales `j` y `j + mitad`, así que el par
+comparte el mayor de los dos. Sobre 512 tokens (KL media):
+
+| modelo, primer prefill | sin equilibrar | **el máximo** | con piso en la mediana |
+|---|---:|---:|---:|
+| 0,5B, 16 tokens | 0,0376 | **0,0026** | 0,0043 |
+| 0,5B, 64 | 0,0355 | **0,0031** | 0,0056 |
+| 1,5B, 16 | 0,0092 | **0,0025** | 0,0059 |
+| 1,5B, 64 | **0,0083** | 0,0104 | 0,0091 |
+| 3B, 16 | 0,0023 | **0,0018** | 0,0021 |
+| 3B, 64 | 0,0027 | **0,0018** | 0,0023 |
+
+El máximo gana en 5 de 6. También se probó la raíz de la media de los
+cuadrados como escala, peor (0,0047 en el 0,5B y 0,018 en el 1,5B).
+`COSXAMIX_KV_SIN_EQUILIBRIO` lo apaga.
+
+**Lo que dijo la batería.** Con las claves en Q8_0 sin equilibrar, las 15
+respuestas del 3B fueron idénticas a f16. Con el equilibrio —el máximo y
+también el piso en la mediana— dio 11/15 igual, pero una respuesta cambió a
+peor redacción: «porque el peso del agua flota suyo más que el del barco»,
+donde f16 dice «flota porque su peso específico es menor que el de la
+densidad del agua». Las dos variantes la cambian igual: ahí el 3B tiene dos
+tokens casi empatados y cualquier perturbación lo da vuelta. Se eligió por
+la KL, que mide miles de posiciones, y no por una respuesta de 15; queda
+anotado por si en el uso aparece otra cosa.
+
+**El caché final** (`COSXAMIX_KV` sin poner), en el 3B con 1.024 tokens:
+**19,1 KB por token en vez de 36,0** (−47%), KL 0,0015, el máximo igual en
+el 99,2%, y el decode a 81,1 ms contra 82,1 en f16. La primera versión era
+un 5% más lenta: la escala de cada bloque se convertía con `leer_f16`, por
+software y con ramas; con `vcvtph2ps` (`kernels::x86::f16_en`) se
+igualó, y lo mismo se cambió en los kernels de Q5_0 y Q8_0 de la §49.
+
+Lo encontró la medición: `Cache::truncar` recortaba las dos mitades con el
+ancho de las claves, y con las claves en f16 y los valores en Q8_0 las
+claves en Q8_0 están vacías y borraba los valores (test
+`truncar_respeta_el_formato_de_cada_mitad`). El préstamo de prefijo entre
+sesiones lleva la escala con él (`measure_shared_prefix`: 130 de 220
+tokens de otra sesión, la respuesta bien).
+
+## 54. Unigram con Viterbi: aprende antes, no llega más lejos
+
+El punto del plan después del caché. El BPE propio (§19) parte cada palabra
+aplicando sus fusiones en el orden en que las aprendió: una codicia. Unigram
+(Kudo, 2018; el de SentencePiece) le da a cada pieza una probabilidad y parte
+cada palabra por **Viterbi**, la partición de mayor `Σ log p` entre todas.
+`src/unigram.rs` lo entrena entero: semillas (las subcadenas de 2 a 16 bytes,
+en bordes de carácter, de más frecuencia × largo), EM con forward-backward
+sobre el retículo de cada palabra, y poda del cuarto de piezas que menos
+empeora el corpus al sacarlas, hasta el tamaño pedido. Los 256 bytes están
+siempre: no hay token desconocido. Tests: Viterbi contra probar todas las
+particiones, entrenar dos veces da lo mismo, bytes al azar ida y vuelta.
+
+**Comprimir: igual.** `examples/measure_unigram.rs`, sobre texto que el
+entrenamiento no vio (tokens; menos es mejor):
+
+| vocabulario | corpus | BPE | BPE + Viterbi | la cota: menos tokens | unigram |
+|---:|---|---:|---:|---:|---:|
+| 1.024 | Quijote | 80.570 | 79.916 | 79.792 | 80.237 |
+| 8.192 | Quijote | 57.395 | 57.198 | 57.111 | 58.116 |
+| 8.192 | documentos | 32.675 | 32.949 | 32.441 | 33.198 |
+
+«BPE + Viterbi» es el vocabulario del BPE con probabilidades por EM: separa
+partir mejor de tener otras piezas. «La cota» es la partición con menos
+tokens que admite ese vocabulario. Todo cae dentro del 1%: **por menos tokens
+—y por lo tanto por velocidad— no hay nada que sacar.**
+
+**Aprender: antes, y después igual.** daiss-mini con cada uno, el Quijote,
+bits por byte:
+
+| | BPE 8.192 | unigram 8.192 |
+|---|---:|---:|
+| 10 minutos (575 pasos los dos), todo el texto de prueba | 1,833 | **1,780** |
+| 10 minutos, la muestra de 16 K tokens | 1,848 | **1,759** |
+| **1.500 pasos**, todo el texto de prueba | **1,670** | 1,686 |
+| 1.500 pasos, la muestra | 1,687 | **1,665** |
+
+A los 10 minutos el unigram iba adelante en toda la curva. A 1.500 pasos las
+dos medidas se contradicen —0,02 para cada lado—, y eso es empate: es el
+tamaño del ruido entre la muestra y el texto entero. Lo que tiene a favor
+unigram es que la partición más probable es más regular, y el modelo la
+aprende antes; con más pasos el BPE la alcanza. La cifra que vale, la de todo
+el texto, da al BPE, así que **el BPE sigue** y el unigram queda como opción
+(`COSXAMIX_VOCAB=unigram8192`); el GGUF de daiss todavía no lo guarda.
+
+**La regularización de subpalabras empeora** a esta escala. Es la otra mitad
+de Kudo: entrenar con particiones sorteadas, `∝ Π p(x)^α`
+(`Unigram::codificar_muestreando`, `COSXAMIX_REGULARIZAR=α,copias`). A 10
+minutos con 4 copias: α = 0,3 da 1,904 y α = 0,6, 1,798, contra 1,780 sin
+ella. Es una defensa contra el sobreajuste y estos modelos todavía no
+sobreajustan; con un corpus chico y muchas más horas, puede cambiar.
+
+**La medición por pasos.** La primera comparación a 30 minutos no sirvió:
+mientras corría el unigram, otro programa ocupó la CPU (1.810 ms por paso
+contra 1.150) e hizo 1.019 pasos contra 1.563. `train_daiss` ahora acepta
+`COSXAMIX_PASOS`: el calendario del lr va por pasos y la carga de la máquina
+cambia cuánto tarda, no el resultado.
+
+## 55. Muestrear según la entropía: min-p ya lo hace
+
+El último punto del plan. La idea: si el modelo está seguro —la entropía de
+su distribución es baja— elegir el máximo, como en voraz, y si duda, sortear
+con min-p. Que el bot conteste los datos como el modelo en voraz y varíe en
+lo abierto. `src/sampler.rs` tiene ahora una `Regla`: `TopP` (la de
+siempre), `MinP(m)` —quedan los tokens con probabilidad de al menos `m`
+veces la del más probable—, `Entropia { umbral, min_p }`, la compuerta, y
+`EntropiaContinua { h0, min_p }`, una fórmula propia: la temperatura
+proporcional a la entropía, `T · min(1, H / h0)`, sin el salto. Las cuatro
+pasan por el mismo camino, así que la especulativa con n-gramas (§52) sigue
+dando la misma distribución con cualquiera (hay test).
+
+`examples/measure_sampling.rs`: la batería de 15 del 3B a temperatura 0,7,
+con varias semillas por regla, y cuatro pedidos abiertos —un saludo, un
+nombre, un chiste, un regalo— para medir cuánto varía: respuestas distintas
+entre las semillas y distinct-2 (pares de tokens distintos sobre el total).
+
+| regla | sobre 15, 6 semillas | 12 semillas | respuestas distintas | distinct-2 |
+|---|---:|---:|---:|---:|
+| voraz | 11,00 | | 4/4 | |
+| top-p 0,9 (hasta ahora) | 9,00 | 9,42 | 46/48 | 0,74 |
+| **min-p 0,05** | | **9,92** | 44/48 | 0,71 |
+| min-p 0,1 | 9,83 | 9,83 | 44/48 | 0,70 |
+| min-p 0,2 | | 9,75 | 44/48 | 0,66 |
+| compuerta, umbral 0,5 y 1,0 | 9,83 | 9,83 | 44/48 | 0,70 |
+| compuerta, umbral 2,0 | 10,00 | | 17/24 | 0,60 |
+| continua, h0 = 2,0 | 9,83 | | 21/24 | 0,75 |
+
+**La compuerta no agrega nada sobre min-p**: con umbral 0,5 y 1,0 da los
+mismos aciertos pregunta por pregunta, y en lo abierto casi lo mismo
+(distinct-2 de 0,82 contra 0,84 en una tanda, igual en la otra). Cuando el modelo está seguro, min-p ya
+deja un solo candidato —nada llega a una fracción del máximo— y la compuerta
+elige lo mismo. min-p es un recorte que se adapta a la entropía. Con umbral
+2,0 sí cambia algo, y cambia lo que no se quería: sube a 10,00 y pierde la
+variedad (17 de 24 respuestas distintas). La fórmula continua cae en el
+medio y no gana en ninguna de las dos.
+
+**Lo que sí sirve es min-p en vez de top-p**: +0,5 sobre 15 con 12
+semillas, y un poco menos de variedad (44 contra 46 respuestas distintas). Lo
+que top-p pierde está en «100 − 37, dividido por 7» (10/12 contra 12/12), el
+kilo de plomo y el barco: preguntas donde la cola de tokens raros, que top-p
+deja entrar y min-p no, a veces se lleva la respuesta. El motor pasa a
+**min-p 0,05** (`sampler::MIN_P_POR_DEFECTO`); `COSXAMIX_MUESTREO` elige
+otra regla con la misma sintaxis (`top-p`, `min-p:0.1`, `entropia:1.0:0.1`,
+`entropia-continua:2.0:0.1`). A temperatura 0 todo sigue siendo voraz y la
+batería no cambia. El costo: una pasada lineal sobre los logits; entre las
+reglas no hay diferencia de tiempo que se vea por encima del ruido.
+
+Con 15 preguntas y 12 semillas, medio punto es poco más que el ruido entre
+las dos tandas (top-p dio 9,00 y 9,42). Se cambia porque no cuesta nada,
+no empeora en ninguna de las dos tandas, y es lo que ya usan llama.cpp y
+otros por defecto; si la variedad que se pierde se nota en el bot, top-p
+vuelve con una variable.
+
+## 56. Q5_0 y Q8_0 en cinco lenguajes: C encontró un error de Rust
+
+Las §49 a §55 se escribieron solo en Rust, y la idea del proyecto es otra:
+cada kernel en los lenguajes de la frontera, medido contra los demás. Los
+kernels de Q5_0 y Q8_0 de la §49 —la mayoría de las matrices del 0,5B, y el
+formato del caché de la §53— están ahora en seis copias
+(`src/kernels/blocks32.rs`, `COSXAMIX_BLOQUES32` elige):
+
+- **Rust con intrínsecos**, los de la §49;
+- **C** (`kernels/blocks32_avx2.c`), el mismo algoritmo traducido;
+- **ensamblador** (`kernels/blocks32_avx2_*.s`, generado por
+  `scripts/gen_blocks32_asm.py`), con dos ideas propias: en Q5_0 el quinto
+  bit sale de `pdep` de BMI2 —ocho bits de `qh` al bit 4 de ocho bytes, en
+  una instrucción— y el valor se arma con su signo (`u − 16`) para usar el
+  truco de signos de Q8_0, sin la corrección con la suma de la entrada; en
+  Q8_0, dos bloques por vuelta con dos acumuladores;
+- **Zig** (`kernels/blocks32.zig`), `@Vector` escrito simple;
+- **Fortran** (`kernels/blocks32.f90`), bucles comunes, y la escala f16
+  decodificada a mano porque Fortran no tiene ese tipo;
+- la referencia escalar.
+
+Un test compara las seis contra la referencia, con los extremos de la
+entrada y bytes de pesos cualesquiera. `examples/measure_blocks32.rs`, una
+fila, ns:
+
+| | Q5_0, 896 | Q5_0, 4.864 | Q8_0, 896 | Q8_0, 4.864 |
+|---|---:|---:|---:|---:|
+| Rust, **antes** | 115 | 664 | 64 | 395 |
+| **Rust, ahora** | **64** | **320** | 40 | 197 |
+| C | 67 | 343 | 42 | 199 |
+| ensamblador | 84 | 445 | **39** | **182** |
+| Zig, primera versión | 176 | 939 | 110 | 592 |
+| **Zig, segunda** | 80 | 392 | 47 | 215 |
+| Fortran, primera versión | 561 | 3.006 | 156 | 877 |
+| **Fortran, segunda** | 237 | 1.240 | 95 | 504 |
+| escalar | 963 | 5.180 | 107 | 572 |
+
+**C iba al doble que Rust con el mismo algoritmo**, y eso no podía ser el
+lenguaje. El ensamblador que genera Rust lo mostró: la escala de cada bloque
+se cargaba con `vpinsrw $0, mem, %xmm0, %xmm2`, y **xmm0 era el
+acumulador**. `vpinsrw` mezcla con el registro de origen, así que la
+conversión de la escala esperaba a la FMA del bloque anterior: una cadena de
+unos 17 ciclos por bloque en vez de 4. LLVM ve que `vcvtph2ps` solo usa el
+carril 0, deja el resto del registro «sin definir» y el asignador eligió el
+acumulador; en C, con el mismo intrínseco y el mismo LLVM, tocó otro.
+Ni `_mm_set1_epi16` ni insertar sobre un vector en cero lo evitan —LLVM los
+simplifica al mismo `vpinsrw`—, así que `kernels::x86::f16_en` es ahora un
+`asm!` de dos instrucciones, `vmovd` y `vcvtph2ps`: `vmovd` escribe el
+registro entero. **Rust queda al doble y empata con C**, y lo mismo vale
+para los kernels de varias filas de la §50, que dan igual bit a bit.
+
+**En el forward no se ve**: el 0,5B da 19,3 a 19,7 ms por token con
+cualquiera de las copias —contra 20,1 en la §49— y Q5_0 va a unos 19 GB/s
+en las tres. Con seis hilos el decode lo limita la RAM, y un kernel el doble
+de rápido por núcleo solo se nota donde hay menos núcleos que ancho de
+memoria: el hardware débil al que apunta el proyecto. La atención con el
+caché en Q8_0 tampoco cambió de forma que se distinga del ruido.
+
+**Lo que dijo cada lenguaje.** El `pdep` del ensamblador pierde en Q5_0
+(445 contra 320): cuatro `pdep` y cuatro inserciones cuestan más que un
+`vpshufb` y una máscara. Los dos acumuladores de Q8_0 ganan un 8% sobre
+Rust.
+
+**Zig, de un tercio a 0,8-0,93 de Rust.** La primera versión multiplicaba a
+16 bits y reducía cada bloque con `@reduce`. Escribir la suma de a pares
+con `@Vector` no alcanzó: LLVM achica la multiplicación a 16 bits
+(`vpmullw`, porque sabe que los productos de dos `i8` entran) y después
+arma las sumas con mezclas, y así iba a la mitad que la primera. Lo que
+funcionó es llamar a las instrucciones por su nombre de LLVM —Zig deja
+declarar `extern fn @"llvm.x86.avx2.pmadd.ub.sw"`— cuando el objetivo
+tiene AVX2, decidido al compilar; la copia baseline y la de ARM siguen con
+`@Vector`, y un `test` de Zig comprueba las dos (`zig test
+kernels/blocks32.zig -mcpu=baseline` y `-mcpu=x86_64_v3`). Q5_0 reparte el
+quinto bit como Rust, con un `@shuffle` de los bytes de `qh` y una máscara.
+
+**Fortran, 2,4 veces en Q5_0 y 1,7 en Q8_0, y todavía a 0,25-0,4.**
+`-fopt-info-vec` dijo qué no vectorizaba. El quinto bit con `ishft` o
+`shiftr` de un corrimiento variable, o con `merge`: «unsupported control
+flow», porque gfortran protege los corrimientos de 32 o más; con una máscara
+constante por valor y `ior(m, -m)` corrido 31, sin ramas, sí. La escala f16
+era una potencia por bloque, y la segunda forma —re-sesgar el exponente y
+calcular aparte el subnormal— eran tres conversiones de entero a real; la
+que quedó es el truco de 2¹¹²: el f16 corrido 13 bits es un f32 que vale el
+f16 por 2⁻¹¹², exacto también con subnormales y cero. Q5_0 rinde con 8
+sumas parciales y un acumulador de 8, como los intrínsecos; Q8_0, con la
+suma simple de productos, que gcc reconoce como producto punto. Armar los
+valores en enteros de 8 bits fue peor (3.860 ns: no vectoriza), y pasar
+arreglos calculados a una función hizo que gfortran llamara a
+`_gfortran_internal_pack`, del runtime que el proyecto no enlaza. Lo que
+falta está en cómo gfortran arma cada bloque: no llega a `vpmaddubsw`.
+Por defecto siguen
+los intrínsecos: los kernels de varias filas son de Rust y la especulativa
+pide que una fila y varias den lo mismo bit a bit.
+
+## 57. El Viterbi del unigram, sobre un trie y en cuatro lenguajes
+
+El Viterbi de la §54 buscaba cada subcadena de hasta 16 bytes en un
+`HashMap`: 16 hashes por posición, encuentre o no. Para escribirlo en otros
+lenguajes hacía falta un vocabulario que cualquiera pueda leer por la ABI de
+C, y la forma natural es un **trie en arreglos planos** (`src/viterbi.rs`):
+una tabla de 256 para el primer byte y, por nodo, sus hijos ordenados por
+byte. Desde cada posición se baja byte a byte y se corta en cuanto no hay
+hijo. Es el mismo Viterbi —sumas en f64, `>` estricto, los finales en el
+mismo orden—, en Rust, C (`kernels/viterbi.c`, portable) y Zig
+(`kernels/viterbi.zig`); un test exige los mismos tokens que el de hash, con
+texto no visto y con bytes al azar.
+
+`examples/measure_viterbi.rs`, un unigram de 8.192 (23.691 nodos, 3,5 ms en
+armarse) sobre los 213 KB del Quijote que no vio, palabra por palabra sin
+recordar ninguna:
+
+| | ms | MB/s |
+|---|---:|---:|
+| `HashMap` (el de la §54) | 23,6 | 9,3 |
+| trie, Rust | 11,3 | 19,4 |
+| trie, C | 11,3 | 19,3 |
+| trie, Zig | **10,7** | 20,4 |
+| trie, Ada/SPARK | 11,0-11,5 | 19,5 |
+
+**El algoritmo da 2,1 veces; el lenguaje, nada.** Seguir punteros por un
+trie no es aritmética que un compilador pueda acomodar distinto: los tres
+quedan dentro del 5%. `Unigram::codificar` usa ahora el trie (en Rust por
+defecto; `COSXAMIX_VITERBI` elige `hash`, `rust`, `c` o `zig`), armado la
+primera vez que se codifica y vaciado en cada paso de EM. Con la memoria de
+palabras ya vistas, que es el camino de un texto largo, casi no se nota (9,4
+contra 10,2 ms): pesa en textos cortos y con vocabulario nuevo. El
+entrenamiento sigue con el de hash, que sabe excluir una pieza.
+
+**La copia en Ada/SPARK** (`ada/src/viterbi_trie.adb`, feature `ada`,
+`COSXAMIX_VITERBI=ada`) es la que trae una prueba. Las otras confían en que
+el trie lo armó `Trie::nuevo`: un índice roto en `hnodo` o `desde` las hace
+leer fuera. Esta recibe el largo de cada arreglo (van al final de `TrieC`,
+donde C y Zig no miran), corta cada uno a su largo real y comprueba cada
+índice que sale de los datos antes de usarlo. GNATprove demuestra, con
+`--level=4` y las 224 comprobaciones del proyecto:
+
+- que ninguna lectura ni escritura cae fuera de su arreglo, ninguna cuenta
+  de enteros se desborda y ninguna suma de f64 da infinito, **sea cual sea
+  el trie**;
+- que si devuelve K tokens, K está entre 1 y el largo del texto y cada token
+  es menor que la cantidad de piezas: se puede indexar el vocabulario con
+  ellos sin mirar.
+
+Si el trie está roto devuelve `u64::MAX` y Rust usa su copia; un test rompe
+el trie de cuatro maneras (hijos a nodos que no existen, rangos fuera de
+`hbyte`, piezas fuera del vocabulario, la raíz) y exige que lo detecte. Lo
+que queda fuera de la prueba es la frontera: que los punteros apunten a
+arreglos de esos largos, y eso lo da Rust, que los arma de sus `Vec`. Como
+SPARK no admite infinitos, "no alcanzada" es el f64 más negativo y no −inf,
+y una posición con puntaje fuera de ±1e300 se salta; los tokens son los
+mismos (el test de las copias la incluye). Se demostró en el primer intento
+(2 min 15 s), y las comprobaciones **no cuestan nada**: 11,0-11,5 ms en la
+misma corrida en que Rust y C dieron 11,3-11,5. Con 21-34% de CPU ocupada
+por el navegador; las cifras sirven para comparar entre sí.
+
+## 58. La entropía de los logits, con una exponencial propia
+
+La compuerta por entropía de la §55 recorre los 151.936 logits de un Qwen
+por token, y costaba **934 µs**: una `exp` de f64 por logit. En el 0,5B,
+que da un token cada 19 ms, eran 5 puntos. `examples/measure_sampling_cost.rs`
+mide cada regla y cada copia.
+
+Las copias (`src/kernels/entropy.rs`, `COSXAMIX_ENTROPIA`) dan el máximo,
+`S = Σ e^d` y `D = Σ d·e^d`, y `H = ln S − D / S` se calcula una vez en
+Rust. Todas usan la misma **exponencial propia en f32**, sin libm —los
+kernels no enlazan la biblioteca de C ni el runtime de Fortran—: 2^t con
+`t = d · log₂e`, el entero de t redondeado con el número mágico 1,5·2²³ y
+2^f, con f en [−0,5, 0,5], por un polinomio de grado 6 (los coeficientes de
+Taylor de 2^f, error relativo ~1e-7; lejos del máximo crece con |d| por el
+redondeo de t, 5e-6 en d = −64, términos que no pesan). d se recorta a −87.
+
+| | µs por token | |
+|---|---:|---:|
+| referencia, f64 y `exp` | 934 | 1,0x |
+| **Rust con intrínsecos** | **85** | 11x |
+| C (clang vectoriza los 8 carriles) | 122 | 7,7x |
+| Zig, `@Vector(8, f32)` | 140 | 6,7x |
+| Fortran, elemental y de a 8 | 212 | 4,4x |
+
+**Rust escrito en 8 carriles con arreglos no se vectorizó**: LLVM dejó ocho
+registros escalares y fue a 683 µs, mientras que clang, con el mismo patrón
+en C, sí. Primero se sospechó de `r as i32` —en Rust satura y mira NaN—, y
+sacar el entero de los bits de `t + 1,5·2²³` no alcanzó; con intrínsecos
+AVX2 fue a 85 y quedó primero, con FMA (C compila con
+`-ffp-contract=off` y no fusiona). La compuerta completa pasa de 1.026 a
+170 µs por token. La regla por defecto, min-p, no calcula la entropía:
+cuesta 100 µs, el máximo y una pasada.
+
+Lo que mostró la medición de las reglas, y vale para la §55: con logits
+planos —los de esta prueba son normales de desvío 2— **top-p 0,9 cuesta 7,4
+ms**, porque los 1.024 candidatos no juntan la masa y ordena el vocabulario
+entero. Con logits reales pasa menos, pero es otra razón para min-p.
+
 ## Cifras que hubo que corregir
 
 Se listan porque una cifra mal medida dirige el trabajo hacia el lado
@@ -2820,6 +3888,17 @@ equivocado, y todas estas lo hicieron un rato.
 
 | se dijo | era | por qué |
 |---|---|---|
+| los kernels de Q5_0 y Q8_0 de la §49 están al límite: 18,4 GB/s en el forward | por núcleo iban a la mitad de lo que podían, por una dependencia falsa que puso LLVM; en el forward no se veía porque manda la RAM | solo había una copia, en Rust; la de C, con el mismo algoritmo, fue al doble (§56) |
+| el unigram hace que daiss aprenda mejor: 1,759 contra 1,848 bits por byte | a 10 minutos sí; a 1.500 pasos empata (1,686 contra 1,670 en todo el texto de prueba) | se midió temprano en la curva, donde el unigram va adelante (§54) |
+| las claves en Q8_0 fallan con cabezas de 64 y van bien con las de 128 | el 1,5B tiene cabezas de 128 y perdía (KL 0,0079); lo que manda son los canales atípicos, y equilibrarlos lo arregla | la regla salía de tres modelos; el cuarto la tiró (§53) |
+| el equilibrio por el máximo falla con prompts cortos | con 16 tokens de prefill da igual que con 64 (0,0026 contra 0,0031 en el 0,5B) | era la explicación de una respuesta de la batería; se midió y no era (§53) |
+| los n-gramas hacen el motor un 6% más lento en una explicación libre | **más rápido**: 7,10 s contra 7,73 para 96 tokens | `measure_generation` medía con «Hola.» y restaba un pedido que paraba por el máximo a uno que terminaba solo; el bucle viejo hacía un forward de más en uno y no en el otro (§52) |
+| el 0,5B como borrador da 1,11x | **1,03x** medido de punta a punta | la cuenta usaba la aceptación de las conversaciones (75,5%; en prompts nuevos, 70%) y el borrador a 20 ms (por ronda cuesta 26,9, porque a veces procesa 2 tokens) (§50) |
+| el 0,5B no va al ritmo de la RAM por sincronizar hilos en matrices chicas y por la capa de salida | la salida es el 15%; lo demás era **Q5_0 sin kernel fusionado**, a 4,7 GB/s | se supuso sin pasar el 0,5B por `measure_decode`, que lo mostró en una línea (§49) |
+| el 0,5B como borrador acierta el 28-50% | **76%** contra el máximo del 3B | se comparó contra el texto muestreado, y con verificación voraz cuenta el máximo del grande (§48) |
+| verificar 4 posiciones cuesta ~1,5 tokens y la ronda ~2,5-2,7 | 4 posiciones cuestan **1,94** tokens en el motor propio | era una estimación desde el prefill; se midió (§48) |
+| E8 con la Hessiana: un tercio de la KL de Q2_K | en el 3B, KL 0,66 contra 0,91, pero **peor** en el texto de otro tema (1,14 contra 0,80) y 1/15 contra 7/15 en la batería | el texto «aparte» era del Quijote, como la calibración (§43) |
+| E8 simulado en el 0,5B entero: 5/15, KL 0,43 | eran solo las 24 `ffn_down`; con las 168 matrices, E8 da KL 3,47 y con la Hessiana, secuencial y en su métrica, 1,20 | `simular` pedía filas múltiplo de 256 y el 0,5B tiene 896 (§42) |
 | 6,1 tok/s de generación | ~25 tok/s | se dividían tokens por el tiempo **total**, con respuestas de 1-2 tokens donde el prefill domina |
 | al 30% del techo de memoria | el 3B está al **51%** | el 30% era del 0,5B |
 | el techo es 37,5 GB/s y el 3B está al 51-66% | la RAM es DDR4-2133: **~30 GB/s medidos**, y el 3B está al ~82% | el 37,5 nunca se midió en esta máquina; el máximo teórico de la RAM instalada es 34,1 (§33) |

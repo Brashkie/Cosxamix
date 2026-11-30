@@ -223,10 +223,11 @@ impl Config {
     /// Bytes del caché de atención por token, que es lo que decide cuánto
     /// contexto entra en memoria.
     ///
-    /// Dos tensores —clave y valor— por capa, en `f16`, que es como los
-    /// guarda el motor desde la 0.12.0 (`forward::Cache`).
+    /// Dos tensores —clave y valor— por capa, en Q8_0 —34 bytes por cada 32
+    /// valores—, que es como los guarda el motor por defecto
+    /// (`forward::Cache`, DECISIONES §53). En f16 eran 64.
     pub fn bytes_de_cache_por_token(&self) -> u64 {
-        2 * self.capas as u64 * self.dim_kv() as u64 * 2
+        2 * self.capas as u64 * (self.dim_kv() as u64 / 32 * 34)
     }
 
     /// Las declaraciones de todos los tensores, en el orden en que se

@@ -9,6 +9,7 @@
 //!   cargo run --release --example compare_models -- --cuant
 //!   cargo run --release --example compare_models -- --qwen3
 //!   cargo run --release --example compare_models -- --e8
+//!   cargo run --release --example compare_models -- --e8-3b
 //!
 //! `--cuantizador` compara el Q3_K_M oficial con el recuantizado por nosotros, y
 //! `--qwen3` el Qwen2.5-3B de por defecto con el Qwen3-4B-Instruct-2507.
@@ -212,15 +213,61 @@ fn main() {
         return;
     }
 
+    // Lo mismo en el 3B en F16 (`merge_gguf` une las dos partes oficiales):
+    // ahí la batería distingue (DECISIONES §43 y §44).
+    if std::env::args().any(|a| a == "--e8-3b") {
+        for (nombre, gguf) in [
+            ("3b f16", "modelos/qwen2.5-3b-instruct-fp16.gguf"),
+            ("3b q3k (3,44 bits)", "modelos/sim2-3b-q3k.gguf"),
+            ("3b q2k (2,63 bits)", "modelos/sim2-3b-q2k.gguf"),
+            (
+                "3b e8 + Hessiana, secuencial y en su métrica (2,06 bits)",
+                "modelos/sim2-3b-e8hsm.gguf",
+            ),
+            (
+                "3b e8 lo mismo, calibrado con chat (2,06 bits)",
+                "modelos/sim2-3b-e8hsm-chat.gguf",
+            ),
+            ("3b q4k (4,5 bits)", "modelos/sim2-3b-q4k.gguf"),
+            (
+                "3b e8 residual en las raíces, con chat (3,125 bits)",
+                "modelos/sim2-3b-e8r3.gguf",
+            ),
+            (
+                "3b e8 residual doble, con chat (4,125 bits)",
+                "modelos/sim2-3b-e8r4.gguf",
+            ),
+        ] {
+            // `--solo=a,b`: solo los que llevan alguno de esos textos en el
+            // archivo (la batería va a temperatura 0: lo ya medido no cambia).
+            let solo = std::env::args().find_map(|a| a.strip_prefix("--solo=").map(String::from));
+            if solo.is_some_and(|t| !t.split(',').any(|x| gguf.contains(x))) {
+                continue;
+            }
+            medir_con(nombre, gguf, "modelos/tokenizer-3b.json");
+        }
+        return;
+    }
+
     // Pesos como fórmulas (ROADMAP 12): el 0,5B en F16 contra sus copias con
-    // las matrices por Q3_K, Q2_K y E8 girado y de vuelta (`measure_lattice
-    // simular`). Mide la inteligencia que deja cada esquema, sin kernel.
+    // todas las matrices de las capas por Q3_K, Q2_K, E8 girado y E8 con la
+    // Hessiana, y de vuelta (`measure_lattice simular`). Mide la inteligencia
+    // que deja cada esquema, sin kernel. E8 en el 0,5B escala de a 128 en las
+    // filas de 896 (2,125 bits) y de a 256 en `ffn_down` (2,06).
     if std::env::args().any(|a| a == "--e8") {
         for (nombre, gguf) in [
             ("0.5b f16", "modelos/qwen2.5-0.5b-instruct-fp16.gguf"),
-            ("0.5b q3k (3,44 bits)", "modelos/sim-0.5b-q3k.gguf"),
-            ("0.5b q2k (2,63 bits)", "modelos/sim-0.5b-q2k.gguf"),
-            ("0.5b e8 girado (2,06 bits)", "modelos/sim-0.5b-e8.gguf"),
+            ("0.5b q3k (3,44 bits)", "modelos/sim2-0.5b-q3k.gguf"),
+            ("0.5b q2k (2,63 bits)", "modelos/sim2-0.5b-q2k.gguf"),
+            ("0.5b e8 girado (~2,1 bits)", "modelos/sim2-0.5b-e8.gguf"),
+            (
+                "0.5b e8 + Hessiana (~2,1 bits)",
+                "modelos/sim2-0.5b-e8h.gguf",
+            ),
+            (
+                "0.5b e8 + Hessiana, secuencial y en su métrica (~2,1 bits)",
+                "modelos/sim2-0.5b-e8hsm.gguf",
+            ),
         ] {
             medir_con(nombre, gguf, "modelos/tokenizer.json");
         }
@@ -234,6 +281,10 @@ fn main() {
             ("qwen2.5-3b", "modelos/qwen2.5-3b-instruct-q3_k_m.gguf"),
             ("qwen3-4b", "modelos/qwen3-4b-instruct-2507-q3_k_m.gguf"),
         ] {
+            let solo = std::env::args().find_map(|a| a.strip_prefix("--solo=").map(String::from));
+            if solo.is_some_and(|t| !t.split(',').any(|x| gguf.contains(x))) {
+                continue;
+            }
             medir_con(nombre, gguf, "modelos/tokenizer-3b.json");
         }
         return;

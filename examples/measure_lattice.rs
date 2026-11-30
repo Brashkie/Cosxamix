@@ -1,180 +1,434 @@
-//! Etapa 12 del ROADMAP, primer experimento: ¿la red E8 cuantiza mejor que
-//! los k-quants a 2 bits por peso?
+//! Etapa 12 del ROADMAP: ¿la red E8 cuantiza mejor que los k-quants a 2 bits
+//! por peso? Las cuentas están en `cosxamix::lattice`.
 //!
 //! Sobre matrices reales en F16 (sin cuantizar: medir sobre un modelo que ya
 //! viene en Q3_K favorece a cualquier esquema parecido a Q3_K), se compara el
-//! error relativo `‖W − Ŵ‖² / ‖W‖²` de:
-//!
-//! - **Q2_K, Q3_K y Q4_K**, con el cuantizador propio (`quant_kquants`);
-//! - **E8**: cada grupo de 8 pesos va al punto más cercano de la red E8 —la de
-//!   empaquetado de esferas más densa en 8 dimensiones— dentro de la bola de
-//!   norma² ≤ 10, que tiene 56.881 puntos y entra en un índice de 16 bits: 2
-//!   bits por peso, más una escala f16 por bloque de 256 (2,0625);
-//! - **E8 con rotación**: lo mismo después de girar cada bloque de 256 con una
-//!   transformada de Hadamard con signos al azar, la idea de QuIP#. Gira sin
-//!   cambiar las distancias, así que el error se mide igual en el espacio
-//!   girado, y deja los pesos más parecidos a una gaussiana: los valores
-//!   extremos se reparten entre los 256. Al usar el modelo, la entrada se gira
-//!   con la misma transformada, que cuesta `256 · log2(256)` sumas por bloque.
-//!
-//! Es el primer filtro: si E8 no le gana a Q2_K acá, no vale la pena escribir
-//! el kernel. Si gana, lo que decide es la batería y la KL del modelo entero.
+//! error relativo `‖W − Ŵ‖² / ‖W‖²` de Q2_K, Q3_K, Q4_K, E8 y E8 girado
+//! (DECISIONES §40):
 //!
 //!     cargo run --release --example measure_lattice
 //!     cargo run --release --example measure_lattice -- modelo-f16.gguf
 //!
 //! Y el modelo entero, que es lo que decide:
 //!
-//!     measure_lattice -- simular origen-f16.gguf destino.gguf (e8|q2k|q3k)
-//!     measure_lattice -- kl original.gguf otro.gguf
+//!     measure_lattice -- simular origen-f16.gguf destino.gguf (e8|e8h|e8hs|e8hm|e8hsm|e8r3hsm|e8r4hsm|q2k|q3k|q4k)
+//!     measure_lattice -- kl original.gguf otro.gguf [otro2.gguf ...]
+//!     measure_lattice -- conversar origen-f16.gguf modelos/corpus/chat.txt
 //!
 //! `simular` escribe una copia en F16 donde cada matriz de las capas pasó por
 //! el esquema y volvió: el motor la corre tal cual, sin kernel nuevo, y se
 //! puede medir la inteligencia que le queda (batería de `compare_models
 //! -- --e8`). Los embeddings quedan en F16 en todos, para comparar parejo.
+//!
+//! `e8h` es E8 girado **mirando la Hessiana** (DECISIONES §42): corre el
+//! modelo original sobre un texto de calibración, suma `Xᵀ X` de la entrada
+//! de cada matriz, y cuantiza compensando el error de cada grupo en los que
+//! faltan. Por cada matriz imprime el error de la salida de la capa con y sin
+//! la Hessiana. `COSXAMIX_CALIBRACION` es cuántos trozos de 512 tokens usa
+//! (8 por defecto). Con `COSXAMIX_CHAT=archivo`, la mitad de los trozos sale
+//! de ese archivo: las conversaciones que escribe `conversar`, donde el mismo
+//! modelo contesta preguntas variadas con la plantilla de chat (§44).
+//!
+//! `e8hs` es lo mismo **en secuencia**: cada capa se calibra con las
+//! anteriores ya cuantizadas (`Modelo::sustituir`), así que compensa también
+//! el error que le llega de ellas.
+//!
+//! Con una `m` al final (`e8hm`, `e8hsm`), el punto de E8 de cada grupo se
+//! busca en la métrica de la Hessiana (`lattice::Metrica`).
+//!
+//! `e8r3hsm` y `e8r4hsm` son **E8 residual** (DECISIONES §46): un segundo
+//! punto, con su propia escala, cuantiza lo que deja el primero. En la bola
+//! de las 240 raíces son 3,125 bits por peso; en la grande, 4,125.
+//!
 //! `kl` mide la divergencia KL media, token por token, de `otro` contra
-//! `original` sobre un texto en español.
+//! `original` sobre dos textos en español: uno corto y común, y un tramo del
+//! Quijote que la calibración no toca.
 
+use std::collections::HashMap;
 use std::path::Path;
 
-use cosxamix::gguf::{Gguf, Pesos, TipoGgml, Valor};
+use rayon::prelude::*;
+
+use cosxamix::forward::{Cache, Entrada, Modelo};
+use cosxamix::gguf::{Gguf, InfoTensor, Pesos, TipoGgml, Valor};
 use cosxamix::gguf_write::{Declaracion, Escritor};
+use cosxamix::lattice::{self, Hessiana};
 use cosxamix::quant::{cuantizar_bloques, descuantizar};
+use cosxamix::tokenizer_json::TokenizadorJson;
 
-/// El punto de D8 más cercano a `x`: redondear cada coordenada y, si la suma
-/// queda impar, redondear para el otro lado la que más perdió (Conway y
-/// Sloane, cap. 20).
-fn d8(x: &[f32; 8]) -> [f32; 8] {
-    let mut r = x.map(f32::round);
-    let suma: f32 = r.iter().sum();
-    if (suma as i64).rem_euclid(2) != 0 {
-        let (i, _) = x
+/// Qué matrices de las capas entran: todas las de 2 dimensiones. Los
+/// k-quants van por bloques de 256 sobre el tensor entero; E8 gira y escala
+/// por tramos de cada fila (`lattice::bloque_para`).
+fn entra(t: &InfoTensor) -> bool {
+    t.nombre.starts_with("blk.")
+        && t.dims.len() == 2
+        && t.elementos().is_multiple_of(256)
+        && t.dims[0].is_multiple_of(8)
+}
+
+/// La capa y la entrada de una matriz, por su nombre.
+fn capa_y_entrada(nombre: &str) -> Option<(usize, Entrada)> {
+    let mut partes = nombre.split('.');
+    partes.next()?;
+    let capa = partes.next()?.parse().ok()?;
+    let e = match partes.next()? {
+        "attn_q" | "attn_k" | "attn_v" => Entrada::Atencion,
+        "attn_output" => Entrada::SalidaAtencion,
+        "ffn_gate" | "ffn_up" => Entrada::Ffn,
+        "ffn_down" => Entrada::Down,
+        _ => return None,
+    };
+    Some((capa, e))
+}
+
+/// E8 girado sin Hessiana, fila por fila, en su sitio.
+fn e8_girado(w: &mut [f32], k: usize) {
+    let b = lattice::bloque_para(k);
+    let s = lattice::signos(b);
+    lattice::girar(w, b, &s);
+    w.par_chunks_mut(b).for_each(lattice::bloque_e8);
+    lattice::desgirar(w, b, &s);
+}
+
+/// El texto de calibración, en trozos de 512 tokens: el Quijote en varios
+/// lugares, la documentación y código. Ninguno es el texto de la KL ni las
+/// preguntas de la batería.
+/// Lo que se le pregunta al modelo para que arme su propia calibración en
+/// formato de chat (DECISIONES §44). Variado a propósito: cuentas, formato,
+/// código, conocimiento, razonamiento y charla, en tres idiomas. Ninguna es
+/// una pregunta de la batería de `compare_models`, ni se le parece de cerca.
+const CONVERSACIONES: &[(&str, &str)] = &[
+    ("Eres un asistente útil.", "Una receta tiene 250 g de harina para 4 personas. ¿Cuánta harina hace falta para 10? Explica la cuenta."),
+    ("Eres un asistente útil.", "Si un litro de leche cuesta 1,20 y compro 7, ¿cuánto pago y cuánto me devuelven de un billete de 20?"),
+    ("Eres un tutor de matemáticas.", "¿Qué es un número primo? Da los primos menores que 30."),
+    ("Eres un tutor de matemáticas.", "Resuelve paso a paso: 3x + 7 = 31."),
+    ("Eres un tutor de matemáticas.", "¿Cuál es el área de un círculo de radio 4? Usa pi = 3,14."),
+    ("You are a helpful assistant.", "A car travels 180 km in 2 hours and 15 minutes. What is its average speed?"),
+    ("You are a helpful assistant.", "What is 15% of 240? Show the steps."),
+    ("Você é um assistente prestativo.", "Quanto é 48 dividido por 6, mais 9?"),
+    ("Responde en formato JSON válido y nada más.", "Dame nombre, país y año de fundación de tres ciudades antiguas."),
+    ("Responde con una lista numerada.", "Cinco consejos para dormir mejor."),
+    ("Responde en una sola línea.", "¿Para qué sirve una brújula?"),
+    ("Responde solo con sí o no.", "¿La Tierra gira alrededor del Sol?"),
+    ("Answer in exactly two sentences.", "Why do leaves change color in autumn?"),
+    ("Responde en mayúsculas.", "Dime tres frutas tropicales."),
+    ("Eres un programador experto.", "Escribe una función en Python que diga si una palabra es palíndromo."),
+    ("Eres un programador experto.", "Explica qué hace este código: for i in range(10): print(i * i)"),
+    ("You are an expert programmer.", "Write a Rust function that returns the largest element of a slice of i32."),
+    ("You are an expert programmer.", "What is the difference between a stack and a queue?"),
+    ("Eres un programador experto.", "Escribe una consulta SQL que cuente los clientes por ciudad."),
+    ("Eres un programador experto.", "¿Qué significa el error «undefined is not a function» en JavaScript?"),
+    ("Eres un asistente útil.", "¿Quién escribió Cien años de soledad y de qué trata?"),
+    ("Eres un asistente útil.", "¿Cuál es el río más largo de Sudamérica?"),
+    ("Eres un asistente útil.", "Explica qué es la inflación para alguien de 12 años."),
+    ("Eres un asistente útil.", "¿Qué diferencia hay entre un virus y una bacteria?"),
+    ("You are a helpful assistant.", "Who painted the Mona Lisa, and roughly when?"),
+    ("You are a helpful assistant.", "What causes the tides?"),
+    ("Você é um assistente prestativo.", "Qual é a capital do Canadá e qual é a sua maior cidade?"),
+    ("Você é um assistente prestativo.", "Explique em poucas palavras o que é a fotografia digital."),
+    ("Eres un asistente que razona con cuidado.", "Ana es mayor que Luis y Luis es mayor que Marta. ¿Quién es la menor?"),
+    ("Eres un asistente que razona con cuidado.", "Un caracol sube 3 metros de día y baja 2 de noche. ¿Cuántos días tarda en salir de un pozo de 10 metros?"),
+    ("Eres un asistente que razona con cuidado.", "Si todos los gatos son animales y algunos animales vuelan, ¿se sigue que algunos gatos vuelan?"),
+    ("You think carefully before answering.", "I have two coins that add up to 30 cents, and one of them is not a nickel. What are they?"),
+    ("Eres un asistente que razona con cuidado.", "¿Qué es más largo, una semana o 160 horas?"),
+    ("Eres un asistente amable.", "Hola, ¿cómo estás? Hoy tuve un día largo en el trabajo."),
+    ("Eres un asistente amable.", "Recomiéndame una película para ver en familia y dime por qué."),
+    ("Eres un asistente amable.", "Escribe un mensaje corto para felicitar a un amigo por su cumpleaños."),
+    ("Eres un asistente amable.", "Estoy aprendiendo a tocar la guitarra, ¿por dónde empiezo?"),
+    ("You are a friendly assistant.", "Give me an idea for a weekend trip near the mountains."),
+    ("Você é um assistente amigável.", "Me dá uma ideia de jantar rápido e saudável?"),
+    ("Eres un escritor.", "Escribe un poema de cuatro versos sobre el mar."),
+    ("Eres un escritor.", "Resume en tres frases la historia de Caperucita Roja."),
+    ("Eres un traductor.", "Traduce al inglés: «Mañana vamos a ir al mercado temprano.»"),
+    ("You are a translator.", "Translate into Spanish: \"The library closes at eight on weekdays.\""),
+    ("Eres el asistente de un grupo de WhatsApp.", "¿Qué comandos tiene el bot? Responde como si fueras el bot."),
+    ("Eres el asistente de un grupo de WhatsApp.", "Alguien mandó spam en el grupo, ¿qué hago?"),
+    ("Eres un asistente útil.", "Convierte 3 horas y 45 minutos a minutos."),
+    ("Eres un asistente útil.", "Ordena de menor a mayor: 0,5; 1/3; 0,45; 2/5."),
+    ("Eres un asistente útil.", "Dame un ejemplo de oración con sujeto, verbo y complemento, y señala cada parte."),
+];
+
+/// `conversar`: el modelo contesta cada pregunta de `CONVERSACIONES` con la
+/// plantilla de chat, y las conversaciones enteras (plantilla incluida) van a
+/// `destino`. Es la calibración de `COSXAMIX_CHAT`. Con temperatura 0,7 y
+/// semilla fija: variado y reproducible.
+fn conversar(origen: &Path, destino: &Path) -> Result<(), String> {
+    let tok = TokenizadorJson::para_modelo(origen, Path::new("modelos/tokenizer.json"))?;
+    let m = Modelo::abrir(origen)?;
+    let mut todo = String::new();
+    let inicio = std::time::Instant::now();
+    let mut tokens = 0;
+    for (i, (sistema, usuario)) in CONVERSACIONES.iter().enumerate() {
+        let prompt = format!(
+            "<|im_start|>system\n{sistema}<|im_end|>\n<|im_start|>user\n{usuario}<|im_end|>\n<|im_start|>assistant\n"
+        );
+        let ids = tok.codificar(&prompt);
+        let mut cache = Cache::nuevo(&m.cfg);
+        let mut muestreador = cosxamix::sampler::Muestreador::nuevo(i as u64 + 1, 0.7, 0.9);
+        let salida = m.generar(&ids, 200, &mut muestreador, &mut cache, |_| true)?;
+        tokens += salida.len();
+        let respuesta = tok.decodificar(&salida, true);
+        todo.push_str(&format!("{prompt}{}<|im_end|>\n", respuesta.trim()));
+        println!(
+            "  {:>2}/{} {} tokens, {:.0} s",
+            i + 1,
+            CONVERSACIONES.len(),
+            salida.len(),
+            inicio.elapsed().as_secs_f64()
+        );
+    }
+    std::fs::write(destino, &todo).map_err(|e| e.to_string())?;
+    println!(
+        "  {} conversaciones, {} tokens generados, {} con la plantilla, en {}",
+        CONVERSACIONES.len(),
+        tokens,
+        tok.codificar(&todo).len(),
+        destino.display()
+    );
+    Ok(())
+}
+
+fn calibracion(tok: &TokenizadorJson, trozos: usize) -> Result<Vec<Vec<u32>>, String> {
+    let leer = |r: &str| std::fs::read_to_string(r).map_err(|e| format!("{r}: {e}"));
+    // Con `COSXAMIX_CHAT` (lo que escribe `conversar`), la mitad de los
+    // trozos sale de ahí, repartidos a lo largo del archivo.
+    let mut salida = Vec::new();
+    if let Ok(ruta) = std::env::var("COSXAMIX_CHAT") {
+        let chat = tok.codificar(&leer(&ruta)?);
+        let todos = chat.as_chunks::<512>().0;
+        let n = (trozos / 2).min(todos.len());
+        for i in 0..n {
+            salida.push(todos[i * todos.len() / n].to_vec());
+        }
+    }
+    let trozos = trozos - salida.len();
+    let quijote = leer("modelos/corpus/quijote.txt")?;
+    let mut fuentes = Vec::new();
+    // Sin la cabecera ni la licencia de Gutenberg. Cada tramo de 4000
+    // caracteres da unos 2 trozos: con más trozos pedidos, más tramos.
+    let (desde, hasta) = (40_000, quijote.len() - 60_000);
+    let tramos = (trozos / 2).max(6);
+    for i in 0..tramos {
+        let mut a = desde + (hasta - desde) * i / tramos;
+        while !quijote.is_char_boundary(a) {
+            a += 1;
+        }
+        let mut b = a + 4_000;
+        while !quijote.is_char_boundary(b) {
+            b += 1;
+        }
+        fuentes.push(quijote[a..b].to_string());
+    }
+    for (ruta, largo) in [("README.es.md", 8_000), ("src/forward.rs", 5_000)] {
+        let t = leer(ruta)?;
+        let mut b = largo.min(t.len());
+        while !t.is_char_boundary(b) {
+            b += 1;
+        }
+        fuentes.push(t[..b].to_string());
+    }
+    let mut texto = Vec::new();
+    // Se reparten: un trozo de cada fuente por vuelta, hasta juntar los pedidos.
+    let ids: Vec<Vec<u32>> = fuentes.iter().map(|f| tok.codificar(f)).collect();
+    let mut vuelta = 0;
+    while texto.len() < trozos {
+        let mut agrego = false;
+        for f in &ids {
+            if let Some(t) = f.as_chunks::<512>().0.get(vuelta) {
+                texto.push(t.to_vec());
+                agrego = true;
+                if texto.len() == trozos {
+                    break;
+                }
+            }
+        }
+        if !agrego {
+            break;
+        }
+        vuelta += 1;
+    }
+    salida.extend(texto);
+    Ok(salida)
+}
+
+/// La cuantización con la Hessiana, de a una capa: los estados de la
+/// calibración (el residuo de cada trozo antes de la capa que toca) se pasan
+/// capa por capa con `Modelo::pasar_capa`, así que cada capa cuesta una
+/// pasada y en memoria hay una sola capa cuantizada a la vez.
+struct Calibrador {
+    modelo: Modelo,
+    estados: Vec<Vec<f32>>,
+    secuencial: bool,
+    metrica: bool,
+    /// La bola de la segunda etapa, en E8 residual.
+    residuo: Option<f32>,
+    /// La capa preparada, y los bytes en F16 de sus matrices.
+    capa: Option<usize>,
+    listos: HashMap<String, Vec<u8>>,
+    sumas: (f64, f64, usize),
+}
+
+impl Calibrador {
+    fn nuevo(
+        modelo: Modelo,
+        trozos: &[Vec<u32>],
+        secuencial: bool,
+        metrica: bool,
+        residuo: Option<f32>,
+    ) -> Result<Self, String> {
+        let estados = trozos
             .iter()
-            .zip(&r)
-            .map(|(a, b)| (a - b).abs())
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .unwrap();
-        r[i] += if x[i] > r[i] { 1.0 } else { -1.0 };
+            .map(|t| modelo.embeber(t))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            modelo,
+            estados,
+            secuencial,
+            metrica,
+            residuo,
+            capa: None,
+            listos: HashMap::new(),
+            sumas: (0.0, 0.0, 0),
+        })
     }
-    r
-}
 
-fn dist2(a: &[f32; 8], b: &[f32; 8]) -> f32 {
-    a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
-}
-
-fn norma2(a: &[f32; 8]) -> f32 {
-    a.iter().map(|x| x * x).sum()
-}
-
-/// E8 = D8 ∪ (D8 + ½): el más cercano de los dos.
-fn e8(x: &[f32; 8]) -> [f32; 8] {
-    let a = d8(x);
-    let medio = x.map(|v| v - 0.5);
-    let b = d8(&medio).map(|v| v + 0.5);
-    if dist2(x, &a) <= dist2(x, &b) {
-        a
-    } else {
-        b
+    /// Las Hessianas de la capa `i`, ya factorizadas (en el espacio girado).
+    fn hessianas(&self, i: usize) -> Result<HashMap<Entrada, (usize, Vec<f32>)>, String> {
+        let mut h: HashMap<Entrada, Hessiana> = HashMap::new();
+        for x in &self.estados {
+            let mut x = x.clone();
+            let t = x.len() / self.modelo.cfg.dim;
+            let mut cache = Cache::nuevo(&self.modelo.cfg);
+            let mut ver = |_: usize, e: Entrada, v: &[f32]| -> bool {
+                let k = v.len() / t;
+                let b = lattice::bloque_para(k);
+                let mut girada = v.to_vec();
+                lattice::girar(&mut girada, b, &lattice::signos(b));
+                h.entry(e)
+                    .or_insert_with(|| Hessiana::nueva(k))
+                    .sumar(&girada);
+                e != Entrada::Down
+            };
+            self.modelo
+                .pasar_capa(i, &mut x, &mut cache, Some(&mut ver))?;
+        }
+        h.into_iter()
+            .map(|(e, h)| Ok((e, (h.k, h.factor(0.01)?))))
+            .collect()
     }
-}
 
-/// Norma² máxima del código: los puntos de E8 con norma² ≤ 10 son
-/// 1 + 240 + 2160 + 6720 + 17520 + 30240 = 56.881, que entran en 16 bits.
-const BOLA: f32 = 10.0;
-
-/// El punto del código más cercano a `x`. Si el más cercano de la red se sale
-/// de la bola, se prueba con `x` encogido hasta que caiga adentro, y se queda
-/// el que menos se aleja del `x` original.
-fn codigo_e8(x: &[f32; 8]) -> [f32; 8] {
-    let p = e8(x);
-    if norma2(&p) <= BOLA {
-        return p;
-    }
-    let mut mejor = [0f32; 8];
-    let mut mejor_d = dist2(x, &mejor);
-    let mut a = 0.97f32;
-    while a > 0.2 {
-        let q = e8(&x.map(|v| v * a));
-        if norma2(&q) <= BOLA {
-            let d = dist2(x, &q);
-            if d < mejor_d {
-                mejor = q;
-                mejor_d = d;
+    /// Cuantiza las matrices de la capa `i` y pasa los estados por ella: con
+    /// las matrices cuantizadas si es secuencial, con las originales si no.
+    fn preparar(&mut self, i: usize, g: &Gguf, mapa: &Pesos) -> Result<(), String> {
+        let factores = self.hessianas(i)?;
+        self.listos.clear();
+        for info in g.tensores.iter().filter(|t| entra(t)) {
+            let Some((capa, entrada)) = capa_y_entrada(&info.nombre) else {
+                continue;
+            };
+            if capa != i {
+                continue;
+            }
+            let (k, n) = (info.dims[0] as usize, info.dims[1] as usize);
+            let mut girada = vec![0f32; info.elementos()];
+            descuantizar(info.tipo, mapa.de(info)?, &mut girada)?;
+            let (kh, m) = &factores[&entrada];
+            assert_eq!(*kh, k);
+            let b = lattice::bloque_para(k);
+            let s = lattice::signos(b);
+            lattice::girar(&mut girada, b, &s);
+            let mut sin = girada.clone();
+            sin.par_chunks_mut(b).for_each(lattice::bloque_e8);
+            let mut con = girada.clone();
+            lattice::e8_con_hessiana(&mut con, n, k, m, b, self.metrica, self.residuo);
+            let es = lattice::error_en_salida(&girada, &sin, k, m);
+            let ec = lattice::error_en_salida(&girada, &con, k, m);
+            self.sumas.0 += es;
+            self.sumas.1 += ec;
+            self.sumas.2 += 1;
+            println!(
+                "  {:<26} error de la salida: {:.5} sin la Hessiana, {:.5} con ({:.0}%)",
+                info.nombre,
+                es,
+                ec,
+                (ec / es - 1.0) * 100.0
+            );
+            lattice::desgirar(&mut con, b, &s);
+            self.listos.insert(info.nombre.clone(), a_f16(&con));
+        }
+        drop(factores);
+        if self.secuencial {
+            for (nombre, bytes) in &self.listos {
+                if g.tensor(nombre).map(|t| t.tipo) != Some(TipoGgml::F16) {
+                    return Err("la versión secuencial pide el origen en F16".into());
+                }
+                self.modelo.sustituir(nombre, bytes.clone())?;
             }
         }
-        a -= 0.03;
-    }
-    mejor
-}
-
-/// Cuantiza un bloque de 256 con E8 y devuelve el error cuadrático. La escala
-/// se busca en una grilla alrededor del RMS y se redondea a f16, como quedaría
-/// guardada.
-fn bloque_e8(x: &[f32]) -> f64 {
-    bloque_e8_vuelta(x).0
-}
-
-/// Lo mismo, y además el bloque reconstruido: lo que daría el modelo.
-fn bloque_e8_vuelta(x: &[f32]) -> (f64, Vec<f32>) {
-    let rms = (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
-    if rms == 0.0 {
-        return (0.0, vec![0.0; x.len()]);
-    }
-    let mut mejor = f64::INFINITY;
-    let mut mejor_s = 0f32;
-    for paso in 0..24 {
-        // El RMS de un punto de la bola anda por 1; se prueba la escala que
-        // lleva el bloque a ese tamaño y alrededores.
-        let s = rms * (0.45 + 0.05 * paso as f32);
-        let s = cosxamix::quant::f16_a_f32(cosxamix::quant::f32_a_f16(s));
-        let mut err = 0f64;
-        let (grupos, _) = x.as_chunks::<8>();
-        for g in grupos {
-            let v: [f32; 8] = g.map(|w| w / s);
-            let q = codigo_e8(&v);
-            for i in 0..8 {
-                let d = (g[i] - q[i] * s) as f64;
-                err += d * d;
-            }
-            if err >= mejor {
-                break;
-            }
+        for x in &mut self.estados {
+            let mut cache = Cache::nuevo(&self.modelo.cfg);
+            self.modelo.pasar_capa(i, x, &mut cache, None)?;
         }
-        if err < mejor {
-            mejor = err;
-            mejor_s = s;
-        }
+        self.modelo.quitar_sustitutos();
+        self.capa = Some(i);
+        Ok(())
     }
-    let (grupos, _) = x.as_chunks::<8>();
-    let vuelta = grupos
-        .iter()
-        .flat_map(|g| codigo_e8(&g.map(|w| w / mejor_s)).map(|q| q * mejor_s))
-        .collect();
-    (mejor, vuelta)
 }
 
-/// Un bloque de 256 por E8 girado, y de vuelta al espacio original: girar,
-/// cuantizar, reconstruir y deshacer el giro (Hadamard normalizada es su
-/// propia inversa; después, los mismos signos).
-fn vuelta_e8_girado(b: &[f32], s: &[f32]) -> Vec<f32> {
-    let mut r: Vec<f32> = b.iter().zip(s).map(|(v, g)| v * g).collect();
-    hadamard(&mut r);
-    let (_, mut q) = bloque_e8_vuelta(&r);
-    hadamard(&mut q);
-    q.iter().zip(s).map(|(v, g)| v * g).collect()
+fn a_f16(v: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(v.len() * 2);
+    for x in v {
+        bytes.extend_from_slice(&cosxamix::quant::f32_a_f16(*x).to_le_bytes());
+    }
+    bytes
 }
 
 /// `simular`: el modelo con cada matriz de las capas por el esquema y de
 /// vuelta, en F16.
 fn simular(origen: &Path, destino: &Path, esquema: &str) -> Result<(), String> {
-    use rayon::prelude::*;
+    const ESQUEMAS: [&str; 10] = [
+        "e8", "e8h", "e8hs", "e8hm", "e8hsm", "e8r3hsm", "e8r4hsm", "q2k", "q3k", "q4k",
+    ];
+    if !ESQUEMAS.contains(&esquema) {
+        return Err(format!("esquema {esquema}: {}", ESQUEMAS.join(", ")));
+    }
+    // e8r3 y e8r4: E8 residual, con la segunda etapa en la bola de las raíces
+    // (3,125 bits por peso) o en la grande (4,125).
+    let residuo = match &esquema[..esquema.len().min(4)] {
+        "e8r3" => Some(lattice::BOLA_RAICES),
+        "e8r4" => Some(lattice::BOLA),
+        _ => None,
+    };
+    let secuencial = esquema.contains("hs");
+    let metrica = esquema.ends_with('m');
+    let hessiana = esquema.starts_with("e8h") || residuo.is_some();
     let g = Gguf::abrir(origen)?;
     let mapa = Pesos::abrir(&g, origen)?;
-    let entra = |t: &cosxamix::gguf::InfoTensor| {
-        t.nombre.starts_with("blk.") && t.dims.len() == 2 && t.dims[0].is_multiple_of(256)
+
+    // Para e8h: el modelo original y la calibración.
+    let mut calibrador = if hessiana {
+        let tok = TokenizadorJson::para_modelo(origen, Path::new("modelos/tokenizer.json"))?;
+        let n = std::env::var("COSXAMIX_CALIBRACION")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8);
+        let trozos = calibracion(&tok, n)?;
+        println!(
+            "  calibración: {} trozos de 512 tokens ({} tokens)",
+            trozos.len(),
+            trozos.len() * 512
+        );
+        Some(Calibrador::nuevo(
+            Modelo::abrir(origen)?,
+            &trozos,
+            secuencial,
+            metrica,
+            residuo,
+        )?)
+    } else {
+        None
     };
+
     let mut e = Escritor::nuevo();
     let mut claves: Vec<&String> = g.metadatos.keys().collect();
     claves.sort();
@@ -184,30 +438,47 @@ fn simular(origen: &Path, destino: &Path, esquema: &str) -> Result<(), String> {
         }
     }
     e.meta("cosxamix.simulado", Valor::Texto(esquema.to_string()));
-    for t in &g.tensores {
+    // Las capas en orden numérico y no el del archivo (0, 1, 10, 11...): en
+    // `e8hs` cada capa se calibra con todas las anteriores ya cuantizadas.
+    let mut orden: Vec<&InfoTensor> = g.tensores.iter().collect();
+    orden.sort_by_key(|t| capa_y_entrada(&t.nombre).map(|(c, _)| c));
+    for t in orden {
         let tipo = if entra(t) { TipoGgml::F16 } else { t.tipo };
         e.tensor(Declaracion::nueva(t.nombre.clone(), &t.dims, tipo));
     }
-    let signos = signos(256);
     let mut hechos = 0;
+    let inicio = std::time::Instant::now();
     e.escribir(destino, |d, w| {
         let info = g.tensor(&d.nombre).ok_or("se perdió un tensor")?;
         let datos = mapa.de(info)?;
         if !entra(info) {
             return w.write_all(datos).map_err(|x| x.to_string());
         }
+        let k = info.dims[0] as usize;
         let mut valores = vec![0f32; info.elementos()];
         descuantizar(info.tipo, datos, &mut valores)?;
         let vuelta: Vec<f32> = match esquema {
-            "e8" => valores
-                .par_chunks_exact(256)
-                .flat_map_iter(|b| vuelta_e8_girado(b, &signos))
-                .collect(),
-            "q2k" | "q3k" => {
-                let tipo = if esquema == "q2k" {
-                    TipoGgml::Q2K
-                } else {
-                    TipoGgml::Q3K
+            "e8" => {
+                let mut v = valores;
+                e8_girado(&mut v, k);
+                v
+            }
+            _ if hessiana => {
+                let c = calibrador.as_mut().unwrap();
+                let (capa, _) =
+                    capa_y_entrada(&info.nombre).ok_or("matriz que no se sabe de dónde lee")?;
+                if c.capa != Some(capa) {
+                    c.preparar(capa, &g, &mapa)?;
+                }
+                let bytes = c.listos.remove(&info.nombre).ok_or("matriz sin preparar")?;
+                hechos += 1;
+                return w.write_all(&bytes).map_err(|x| x.to_string());
+            }
+            _ => {
+                let tipo = match esquema {
+                    "q2k" => TipoGgml::Q2K,
+                    "q3k" => TipoGgml::Q3K,
+                    _ => TipoGgml::Q4K,
                 };
                 let mut bytes = Vec::new();
                 cuantizar_bloques(tipo, &valores, &mut bytes)?;
@@ -215,17 +486,20 @@ fn simular(origen: &Path, destino: &Path, esquema: &str) -> Result<(), String> {
                 descuantizar(tipo, &bytes, &mut v)?;
                 v
             }
-            otro => return Err(format!("esquema {otro}: e8, q2k o q3k")),
         };
-        let mut bytes = Vec::with_capacity(vuelta.len() * 2);
-        for v in vuelta {
-            bytes.extend_from_slice(&cosxamix::quant::f32_a_f16(v).to_le_bytes());
-        }
         hechos += 1;
-        w.write_all(&bytes).map_err(|x| x.to_string())
+        w.write_all(&a_f16(&vuelta)).map_err(|x| x.to_string())
     })?;
+    if let Some((sin, con, cuantas)) = calibrador.as_ref().map(|c| c.sumas) {
+        println!(
+            "  media del error de la salida: {:.5} sin la Hessiana, {:.5} con",
+            sin / cuantas as f64,
+            con / cuantas as f64
+        );
+    }
     println!(
-        "  {hechos} matrices por {esquema}, en {}",
+        "  {hechos} matrices por {esquema} en {:.0} s, en {}",
+        inicio.elapsed().as_secs_f64(),
         destino.display()
     );
     Ok(())
@@ -242,66 +516,95 @@ const TEXTO_KL: &str = "La fotosíntesis es el proceso por el cual las plantas \
     lo convierte a un formato animado y por último se lo envía como sticker.";
 
 /// `kl`: la divergencia KL media de `otro` contra `original`, token por token.
-fn kl(original: &Path, otro: &Path) -> Result<(), String> {
-    use cosxamix::forward::{Cache, Modelo};
-    use cosxamix::tokenizer_json::TokenizadorJson;
+fn kl(original: &Path, otros: &[String]) -> Result<(), String> {
     let tok = TokenizadorJson::para_modelo(original, Path::new("modelos/tokenizer.json"))?;
-    let ids = tok.codificar(TEXTO_KL);
-    let a = Modelo::abrir(original)?;
-    let b = Modelo::abrir(otro)?;
-    let (mut ca, mut cb) = (Cache::nuevo(&a.cfg), Cache::nuevo(&b.cfg));
-    let lsm = |l: &[f32]| -> Vec<f64> {
-        let m = l.iter().fold(f32::MIN, |x, y| x.max(*y)) as f64;
-        let z: f64 = l.iter().map(|v| (*v as f64 - m).exp()).sum::<f64>().ln() + m;
-        l.iter().map(|v| *v as f64 - z).collect()
-    };
-    let (mut suma, mut iguales) = (0f64, 0usize);
-    for id in &ids {
-        let la = lsm(&a.forward(&[*id], &mut ca)?);
-        let lb = lsm(&b.forward(&[*id], &mut cb)?);
-        suma += la
+    let textos = [
+        ("fotosíntesis y stickers", tok.codificar(TEXTO_KL)),
+        (
+            "Quijote fuera de la calibración",
+            tok.codificar(&texto_aparte()?),
+        ),
+    ];
+    // De a un modelo por vez: con el original y el otro abiertos a la par, un
+    // 3B en F16 son 13,6 GB que no entran en 16 GB de RAM, y cada token
+    // vuelve a leer los dos del disco. El original va una sola vez y sus
+    // log-probabilidades quedan en memoria (unos 360 MB en el 3B).
+    let referencia: Vec<Vec<Vec<f32>>> = {
+        let a = Modelo::abrir(original)?;
+        textos
             .iter()
-            .zip(&lb)
-            .map(|(p, q)| p.exp() * (p - q))
-            .sum::<f64>();
-        let arg = |l: &[f64]| (0..l.len()).max_by(|i, j| l[*i].total_cmp(&l[*j])).unwrap();
-        iguales += usize::from(arg(&la) == arg(&lb));
+            .map(|(_, ids)| log_probabilidades(&a, ids))
+            .collect::<Result<_, _>>()?
+    };
+    for otro in otros {
+        let b = Modelo::abrir(Path::new(otro))?;
+        println!(
+            "  {}:",
+            Path::new(otro).file_name().unwrap().to_string_lossy()
+        );
+        let (mut suma, mut total) = (0f64, 0usize);
+        for ((nombre, ids), la) in textos.iter().zip(&referencia) {
+            let lb = log_probabilidades(&b, ids)?;
+            let kl = kl_de(la, &lb, nombre);
+            suma += kl * ids.len() as f64;
+            total += ids.len();
+        }
+        println!(
+            "    las dos: KL media {:.4} en {total} tokens",
+            suma / total as f64
+        );
     }
-    println!(
-        "  {}: KL media {:.4} en {} tokens; el siguiente token más probable coincide en el {:.0}%",
-        otro.file_name().unwrap().to_string_lossy(),
-        suma / ids.len() as f64,
-        ids.len(),
-        iguales as f64 * 100.0 / ids.len() as f64
-    );
     Ok(())
 }
 
-/// Transformada de Walsh-Hadamard rápida, normalizada: ortogonal.
-fn hadamard(x: &mut [f32]) {
-    let n = x.len();
-    let mut h = 1;
-    while h < n {
-        for i in (0..n).step_by(2 * h) {
-            for j in i..i + h {
-                let (a, b) = (x[j], x[j + h]);
-                x[j] = a + b;
-                x[j + h] = a - b;
-            }
-        }
-        h *= 2;
+/// Un tramo del Quijote que la calibración no toca: entre sus tramos, que
+/// empiezan en `desde + (hasta − desde)·i/tramos` y miden 4000 caracteres.
+fn texto_aparte() -> Result<String, String> {
+    let q = std::fs::read_to_string("modelos/corpus/quijote.txt").map_err(|e| e.to_string())?;
+    let (desde, hasta) = (40_000, q.len() - 60_000);
+    let mut a = desde + (hasta - desde) / 12;
+    while !q.is_char_boundary(a) {
+        a += 1;
     }
-    let f = 1.0 / (n as f32).sqrt();
-    x.iter_mut().for_each(|v| *v *= f);
+    let mut b = a + 1_500;
+    while !q.is_char_boundary(b) {
+        b += 1;
+    }
+    Ok(q[a..b].to_string())
 }
 
-/// Signos al azar fijos para la rotación: los mismos en todos los bloques, que
-/// es lo que permite girar la entrada una sola vez al usar el modelo.
-fn signos(n: usize) -> Vec<f32> {
-    let mut a = cosxamix::daiss::Azar::con_semilla(0xE8);
-    (0..n)
-        .map(|_| if a.siguiente() & 1 == 0 { 1.0 } else { -1.0 })
+/// La KL media de `b` contra `a` token por token sobre `ids`, y cuántos son.
+/// El log-softmax de los logits tras cada token, de a uno con la caché.
+fn log_probabilidades(m: &Modelo, ids: &[u32]) -> Result<Vec<Vec<f32>>, String> {
+    let mut cache = Cache::nuevo(&m.cfg);
+    ids.iter()
+        .map(|id| {
+            let l = m.forward(&[*id], &mut cache)?;
+            let mx = l.iter().fold(f32::MIN, |x, y| x.max(*y)) as f64;
+            let z = l.iter().map(|v| (*v as f64 - mx).exp()).sum::<f64>().ln() + mx;
+            Ok(l.iter().map(|v| (*v as f64 - z) as f32).collect())
+        })
         .collect()
+}
+
+fn kl_de(la: &[Vec<f32>], lb: &[Vec<f32>], nombre: &str) -> f64 {
+    let (mut suma, mut iguales) = (0f64, 0usize);
+    let arg = |l: &[f32]| (0..l.len()).max_by(|i, j| l[*i].total_cmp(&l[*j])).unwrap();
+    for (p, q) in la.iter().zip(lb) {
+        suma += p
+            .iter()
+            .zip(q)
+            .map(|(p, q)| (*p as f64).exp() * (*p as f64 - *q as f64))
+            .sum::<f64>();
+        iguales += usize::from(arg(p) == arg(q));
+    }
+    let kl = suma / la.len() as f64;
+    println!(
+        "    {nombre}: KL media {kl:.4} en {} tokens; el siguiente token más probable coincide en el {:.0}%",
+        la.len(),
+        iguales as f64 * 100.0 / la.len() as f64
+    );
+    kl
 }
 
 /// Error relativo de un k-quant: cuantizar, descuantizar y comparar.
@@ -310,34 +613,27 @@ fn error_kquant(tipo: TipoGgml, w: &[f32]) -> f64 {
     cuantizar_bloques(tipo, w, &mut bytes).expect("cuantizar");
     let mut vuelta = vec![0f32; w.len()];
     descuantizar(tipo, &bytes, &mut vuelta).expect("descuantizar");
-    let err: f64 = w
-        .iter()
-        .zip(&vuelta)
-        .map(|(a, b)| ((a - b) as f64).powi(2))
-        .sum();
-    err / energia(w)
+    error_relativo(w, &vuelta)
 }
 
-fn energia(w: &[f32]) -> f64 {
-    w.iter().map(|v| (*v as f64).powi(2)).sum()
+fn error_relativo(w: &[f32], q: &[f32]) -> f64 {
+    let err: f64 = w.iter().zip(q).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+    err / w.iter().map(|v| (*v as f64).powi(2)).sum::<f64>()
 }
 
+/// E8 sobre bloques de 256 del tensor entero, con o sin giro. Gira el
+/// bloque y mide en el espacio girado, que da lo mismo: el giro es ortogonal.
 fn error_e8(w: &[f32], rotar: bool) -> f64 {
-    use rayon::prelude::*;
-    let s = signos(256);
-    let err: f64 = w
-        .par_chunks_exact(256)
-        .map(|b| {
-            if rotar {
-                let mut r: Vec<f32> = b.iter().zip(&s).map(|(v, g)| v * g).collect();
-                hadamard(&mut r);
-                bloque_e8(&r)
-            } else {
-                bloque_e8(b)
-            }
-        })
-        .sum();
-    err / energia(w)
+    let mut q = w.to_vec();
+    if rotar {
+        let s = lattice::signos(256);
+        lattice::girar(&mut q, 256, &s);
+        let girada = q.clone();
+        q.par_chunks_mut(256).for_each(lattice::bloque_e8);
+        return error_relativo(&girada, &q);
+    }
+    q.par_chunks_mut(256).for_each(lattice::bloque_e8);
+    error_relativo(w, &q)
 }
 
 fn main() -> Result<(), String> {
@@ -346,7 +642,10 @@ fn main() -> Result<(), String> {
         Some("simular") if a.len() == 4 => {
             return simular(Path::new(&a[1]), Path::new(&a[2]), &a[3]);
         }
-        Some("kl") if a.len() == 3 => return kl(Path::new(&a[1]), Path::new(&a[2])),
+        Some("kl") if a.len() >= 3 => return kl(Path::new(&a[1]), &a[2..]),
+        Some("conversar") if a.len() == 3 => {
+            return conversar(Path::new(&a[1]), Path::new(&a[2]));
+        }
         _ => {}
     }
     cosxamix::machine_load::antes_de_medir();

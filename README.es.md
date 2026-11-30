@@ -266,10 +266,15 @@ La decodificación especulativa sigue fuera: con el motor cerca del techo, la
 cuenta todavía no da (ROADMAP §5).
 
 Lo que más puede mover el techo ahora es **pesos como fórmulas** (ROADMAP §12):
-cuantizar de a 8 pesos con la red E8 dio, en el 0,5B entero, los aciertos de
-Q3_K con 2,06 bits por peso en vez de 3,44 ([DECISIONES §40](DECISIONES.md)).
-Si se sostiene en el 3B, el modelo pesaría la mitad, y el decode, que va al
-ritmo de la RAM, iría cerca del doble.
+cuantizar de a 8 pesos con la red E8, compensando el error de cada grupo
+con la Hessiana de las entradas reales, deja en el 0,5B entero un tercio de
+la KL de Q2_K con un 20% menos de bits (~2,1 por peso; [DECISIONES §42](DECISIONES.md)).
+Con dos puntos de E8 por grupo (**E8 residual**), el 3B calibrado con
+conversaciones que escribe el mismo modelo saca **11 de 15 en la batería,
+lo mismo que en F16, con 4,125 bits por peso**, y 9 de 15 con 3,125 contra 7
+de Q3_K ([§46](DECISIONES.md)). Pesaría un 14% menos que en Q4_K_M sin perder
+respuestas, pero falta un kernel que lo lea sin perder velocidad: el de hoy lee
+a la mitad de velocidad que Q4_K ([§47](DECISIONES.md)).
 
 Más adelante, en un proyecto aparte, va a nacer **QCML** (`.qcml`, *Quantum
 Compression for Machine Learning*): un formato propio que quiere **superar a GGUF
@@ -287,13 +292,13 @@ tamaños que el proyecto define, inicializa y escribe como GGUF:
 
 | modelo | parámetros | Q8_0 | caché/token |
 |---|---:|---:|---:|
-| daiss-mini | 0,08 B | 0,08 GB | 3,0 KB |
-| daiss-0.5b | 0,63 B | 0,62 GB | 12,0 KB |
-| daiss-3b | 3,40 B | 3,36 GB | 36,0 KB |
-| daiss-7b | 7,61 B | 7,54 GB | 56,0 KB |
-| daiss-14b | 14,77 B | 14,62 GB | 192,0 KB |
+| daiss-mini | 0,08 B | 0,08 GB | 1,6 KB |
+| daiss-0.5b | 0,63 B | 0,62 GB | 6,4 KB |
+| daiss-3b | 3,40 B | 3,36 GB | 19,1 KB |
+| daiss-7b | 7,61 B | 7,54 GB | 29,8 KB |
+| daiss-14b | 14,77 B | 14,62 GB | 102,0 KB |
 
-El caché de atención va en f16 desde la 0.12.0; en f32 era el doble.
+El caché de atención va en Q8_0, con las claves equilibradas por canal (DECISIONES §53): un 47% menos que en f16, que fue el formato desde la 0.12.0, y la cuarta parte que en f32.
 
 ```
 cargo run --release --example create_daiss

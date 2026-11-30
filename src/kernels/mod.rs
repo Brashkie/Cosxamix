@@ -76,6 +76,12 @@ pub mod classify;
 pub mod q2k;
 pub mod q5k;
 
+/// Q5_0 y Q8_0 en Rust, ensamblador, C, Zig y Fortran (DECISIONES §56).
+pub mod blocks32;
+
+/// La entropía de los logits en Rust, C, Zig y Fortran (DECISIONES §58).
+pub mod entropy;
+
 /// Multiplicación de matrices en f32 (`C += A · B`), con pesos en f16 o f32:
 /// lo que usan las imágenes.
 pub mod sgemm;
@@ -494,6 +500,121 @@ pub fn dot_q5k_i8(bloques: &[u8], xq: &[i8], xe: &[f32], xs: &[f32]) -> f32 {
     );
 
     q5k::dot(bloques, xq, xe, xs)
+}
+
+/// Producto punto de una fila en **Q5_0** contra una entrada en `i8`, sin
+/// materializar los pesos. Ver [`scalar::dot_q5_0_i8`]. Es el formato de casi
+/// todas las matrices del 0,5B en Q4_K_M: su ancho, 896, no es múltiplo de
+/// 256 y no entra en los k-quants (DECISIONES §49).
+pub fn dot_q5_0_i8(bloques: &[u8], xq: &[i8], xe: &[f32], xs: &[f32]) -> f32 {
+    assert!(
+        xq.len().is_multiple_of(32),
+        "dot_q5_0_i8: la fila tiene que ser multiplo de 32"
+    );
+    assert_eq!(xe.len(), xq.len() / 32, "dot_q5_0_i8: faltan escalas");
+    assert_eq!(xs.len(), xe.len(), "dot_q5_0_i8: faltan sumas");
+    assert!(
+        bloques.len() >= xq.len() / 32 * 22,
+        "dot_q5_0_i8: faltan bytes de pesos"
+    );
+    // Está en Rust, ensamblador, C, Zig y Fortran; [`blocks32::elegida`] dice
+    // cuál corre (por defecto, los intrínsecos).
+    blocks32::dot(blocks32::Formato::Q5_0, bloques, xq, xe, xs)
+}
+
+/// Producto punto de una fila en **Q8_0** contra una entrada en `i8`, sin
+/// materializar los pesos. Ver [`scalar::dot_q8_0_i8`].
+pub fn dot_q8_0_i8(bloques: &[u8], xq: &[i8], xe: &[f32], xs: &[f32]) -> f32 {
+    assert!(
+        xq.len().is_multiple_of(32),
+        "dot_q8_0_i8: la fila tiene que ser multiplo de 32"
+    );
+    assert_eq!(xe.len(), xq.len() / 32, "dot_q8_0_i8: faltan escalas");
+    assert!(
+        bloques.len() >= xq.len() / 32 * 34,
+        "dot_q8_0_i8: faltan bytes de pesos"
+    );
+    blocks32::dot(blocks32::Formato::Q8_0, bloques, xq, xe, xs)
+}
+
+/// Una fila de pesos contra **varias** entradas, desempaquetando cada grupo
+/// una vez (DECISIONES §50): `salida[f] = fila · x_f`. Es lo que pide
+/// verificar un borrador, con 2 a 5 filas.
+///
+/// Devuelve `false` sin tocar `salida` si no hay kernel de varias filas para
+/// el formato —hoy Q3_K, Q6_K, Q5_0 y Q8_0, con AVX2— y entonces el que llama
+/// usa el de una fila. Las entradas van de a 4; el resto, con el de una.
+pub fn dot_varias_i8(
+    tipo: crate::gguf::TipoGgml,
+    bloques: &[u8],
+    xq: &[&[i8]],
+    xe: &[&[f32]],
+    xs: &[&[f32]],
+    salida: &mut [f32],
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::gguf::TipoGgml as T;
+        if !usar_avx2() || !matches!(tipo, T::Q3K | T::Q6K | T::Q5_0 | T::Q8_0) {
+            return false;
+        }
+        // `COSXAMIX_SIN_VARIAS_FILAS` lo apaga, para comparar.
+        static SIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SIN.get_or_init(|| std::env::var_os("COSXAMIX_SIN_VARIAS_FILAS").is_some()) {
+            return false;
+        }
+        let m = xq.len();
+        assert!(xe.len() == m && xs.len() == m && salida.len() == m);
+        let k = xq[0].len();
+        let (sub, bytes) = match tipo {
+            T::Q3K => (16, k / 256 * 110),
+            T::Q6K => (16, k / 256 * 210),
+            T::Q5_0 => (32, k / 32 * 22),
+            _ => (32, k / 32 * 34),
+        };
+        assert!(
+            bloques.len() >= bytes,
+            "dot_varias_i8: faltan bytes de pesos"
+        );
+        for f in 0..m {
+            assert!(xq[f].len() == k && xe[f].len() == k / sub && xs[f].len() == k / sub);
+        }
+        macro_rules! de_a {
+            ($n:literal, $f:expr) => {{
+                let f = $f;
+                let a: [&[i8]; $n] = std::array::from_fn(|i| xq[f + i]);
+                let b: [&[f32]; $n] = std::array::from_fn(|i| xe[f + i]);
+                let c: [&[f32]; $n] = std::array::from_fn(|i| xs[f + i]);
+                // SEGURIDAD: `usar_avx2` comprobó AVX2, FMA y F16C; los largos,
+                // arriba.
+                let r = unsafe {
+                    match tipo {
+                        T::Q3K => x86::dot_q3k_i8_avx2_m::<$n>(bloques, a, b, c),
+                        T::Q6K => x86::dot_q6k_i8_avx2_m::<$n>(bloques, a, b, c),
+                        T::Q5_0 => x86::dot_q5_0_i8_avx2_m::<$n>(bloques, a, b, c),
+                        _ => x86::dot_q8_0_i8_avx2_m::<$n>(bloques, a, b, c),
+                    }
+                };
+                salida[f..f + $n].copy_from_slice(&r);
+            }};
+        }
+        let mut f = 0;
+        while f < m {
+            match m - f {
+                1 => de_a!(1, f),
+                2 => de_a!(2, f),
+                3 => de_a!(3, f),
+                _ => de_a!(4, f),
+            }
+            f += (m - f).min(4);
+        }
+        true
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (tipo, bloques, xq, xe, xs, salida);
+        false
+    }
 }
 
 pub fn silu(salida: &mut [f32], entrada: &[f32]) {
