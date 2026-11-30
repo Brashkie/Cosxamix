@@ -24,7 +24,7 @@ DECISIONES §33). Sin GPU en el camino.
 | lectura del prompt | ~57 tok/s (333 tokens en ~5,8 s, tesela por grupos de 128; DECISIONES §38) |
 | **del techo de memoria** | **~81%** (`30 ÷ 1,644 = 18,2 tok/s`) |
 | calidad | 11/15 preguntas verificables con el motor propio; **Qwen3-4B-Instruct-2507: 14/15** a 10,7 tok/s (DECISIONES §37) |
-| memoria privada | ~150 MB de pico en el primer mensaje (333 tokens), caché de atención en f16 (DECISIONES §39) |
+| memoria privada | ~150 MB de pico en el primer mensaje (333 tokens), caché de atención en Q8_0 desde la 0.13.0, un 47% menos que en f16 (DECISIONES §39 y §53) |
 | sesiones concurrentes | 16, caché LRU, intercalar no cuesta nada |
 | plataformas con kernel vectorizado | x86-64 (AVX2) y ARM/Android (Zig, C con `sdot`, Fortran en la GEMM en f32) |
 
@@ -317,7 +317,7 @@ Lo que falta:
 | daiss-7b | 7,61 B | 28 | 3584 | 28/4 | 7,54 GB | 14,18 GB | 56,0 KB | sí |
 | daiss-14b | 14,77 B | 48 | 5120 | 40/8 | 14,62 GB | 27,51 GB | 192,0 KB | sí |
 
-(El caché por token, en f16 como lo guarda el motor desde la 0.12.0.)
+(El caché por token, en f16 como lo guardaba el motor desde la 0.12.0; desde la 0.13.0 va en Q8_0, un 47% menos, DECISIONES §53.)
 
 El daiss-7b está escrito y comprobado: 339 tensores, 7,54 GB, y **candle lo
 lee con cero diferencias** sobre los 544.538.624 valores de `output.weight`,

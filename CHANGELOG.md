@@ -9,7 +9,7 @@ acá va qué cambió, no por qué.
 
 ---
 
-## [Sin publicar]
+## [0.13.0] - 2026-11-29
 
 - **E8 con la Hessiana** (`src/lattice.rs`, DECISIONES §42): cuantizar cada
   grupo de 8 pesos compensando el error de los ya hechos con el Cholesky de
@@ -1985,6 +1985,7 @@ agrega una sección a uno y se olvida del otro, CI falla.
 - Verificado en esta versión: **22 tests**, 0 avisos, clippy limpio en las tres
   combinaciones (por defecto, `candle`, `zig,candle`).
 
+[0.13.0]: https://github.com/Brashkie/Cosxamix/releases/tag/v0.13.0
 [0.12.0]: https://github.com/Brashkie/Cosxamix/releases/tag/v0.12.0
 [0.11.0]: https://github.com/Brashkie/Cosxamix/releases/tag/v0.11.0
 [0.10.0]: https://github.com/Brashkie/Cosxamix/releases/tag/v0.10.0

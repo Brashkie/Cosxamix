@@ -111,7 +111,8 @@ Donde $\tilde{\mathbf{x}}_{[2i:2i+1]} = (-x_{2i+1}, x_{2i})$. La vectorización 
 ### 2.4 PagedAttention y Estructura del Caché KV
 
 > **Diseño previsto, todavía no implementado.** Lo que hay hoy es más simple:
-> un caché contiguo por capa y por conversación, **en f16** desde la 0.12.0, y
+> un caché contiguo por capa y por conversación, **en Q8_0** desde la 0.13.0
+> (en f16 desde la 0.12.0; DECISIONES §53), y
 > el prefijo común entre conversaciones copiado de una a otra
 > (`forward::Cache::prefijo`). Lo que sigue describe la dirección, no código
 > que exista.

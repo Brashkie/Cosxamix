@@ -10,7 +10,8 @@ it.
 > It serves a GGUF model over HTTP in Ollama's dialect, pre-warmed at startup,
 > with a per-conversation attention cache that reuses the common prefix,
 > *streaming* responses, several models at once with use-based eviction, and
-> LoRA fine-tuning.
+> LoRA fine-tuning. Since 0.13.0: a Q8_0 attention cache, generation with an
+> n-gram draft that gives the same answers, and min-p sampling.
 
 ## The documents
 
@@ -159,6 +160,11 @@ Environment variables:
 | `COSXAMIX_IMAGEN_LIBERAR_MIN` | `10` | Minutes without image requests before the model (2.6 GB peak) is released |
 | `COSXAMIX_TESELA` | unset | `vieja` goes back to the pre-0.12.0 prefill tile and `c` uses the C one, to compare ([DECISIONES §38](DECISIONES.md)) |
 | `COSXAMIX_SGEMM_MICRO` | `rust` | `fortran` uses the Fortran microkernel in the f32 GEMM, with the `fortran` feature ([DECISIONES §37](DECISIONES.md)) |
+| `COSXAMIX_MUESTREO` | `min-p:0.05` | The rule for picking each token: `top-p` (or `top-p:0.95`, the one before 0.13.0), `min-p:0.1`, `entropia:1.0:0.1` (threshold in nats and min-p) or `entropia-continua:2.0:0.1` ([DECISIONES §55](DECISIONES.md)) |
+| `COSXAMIX_KV` | `q8` | The attention cache format: `q8` (keys and values in Q8_0), `q8v` (values only) or `f16`, the 0.12.0 one ([DECISIONES §53](DECISIONES.md)) |
+| `COSXAMIX_KV_SIN_EQUILIBRIO` | unset | Quantizes the keys without balancing them per channel, to compare |
+| `COSXAMIX_SIN_NGRAMAS` | unset | Generates one token at a time, without the n-gram draft ([DECISIONES §51-52](DECISIONES.md)) |
+| `COSXAMIX_VER_NGRAMAS` | unset | Writes to stderr how the draft did on each answer |
 | `RUST_LOG` | `info` | The log level: `error`, `warn`, `info`, `debug` or `trace` |
 
 And for building and measuring:
@@ -168,6 +174,11 @@ And for building and measuring:
 | `COSXAMIX_ESPERAR_CPU` | Seconds a measuring example waits for the CPU to drop below 15% before measuring; without it, it only warns ([DECISIONES §37](DECISIONES.md)) |
 | `COSXAMIX_GFORTRAN` | The gfortran for the `fortran` feature; otherwise MSYS2's on Windows, or the one in PATH |
 | `COSXAMIX_GNAT_GCC` | GNAT's gcc for the `ada` feature; otherwise it is looked up in the Alire cache and in PATH |
+| `COSXAMIX_BLOQUES32`, `COSXAMIX_Q2K`, `COSXAMIX_Q5K`, `COSXAMIX_CLASIFICAR`, `COSXAMIX_ENTROPIA`, `COSXAMIX_VITERBI` | A kernel's language —`escalar`, `avx2`, `rust`, `asm`, `c`, `zig`, `fortran`, `ada` or `hash`, depending on which each one has— to compare copies on the same machine; without them, the fastest measured ([DECISIONES §56-58](DECISIONES.md)) |
+| `COSXAMIX_SIN_Q2K_FUSIONADO`, `COSXAMIX_SIN_Q50_FUSIONADO`, `COSXAMIX_SIN_VARIAS_FILAS`, `COSXAMIX_SIN_AVX2` | Each one turns off an optimization —the Q2_K fused kernel, the Q5_0 and Q8_0 one, the multi-row kernels, everything AVX2— to measure with and without it |
+| `COSXAMIX_TOPE_FUSION` | From how many rows a batch leaves the fused kernels for the blocked matmul |
+| `COSXAMIX_MATMUL=f32` | Dequantizes the weights and multiplies in f32: the slow reference |
+| `COSXAMIX_ZIG=baseline` | Uses the baseline Zig kernels even if the CPU has AVX2 |
 
 **Every `.gguf` in the directory is registered**, not only the one in
 `COSXAMIX_GGUF`: that variable says which one is pre-warmed, not which one
@@ -268,8 +279,14 @@ DDR4-2133), with the row prefetch of 0.9.0 ([DECISIONES §33](DECISIONES.md));
 the 51% quoted before was computed against a ceiling this RAM cannot deliver.
 What's left is small and lives in the kernels. Why 6 cores yield 2.6x instead
 of 6x **is now explained**: a single thread already reads 19 GB/s and 4 saturate
-the RAM. Speculative decoding stays out: with the engine near the ceiling, the
-numbers still don't add up (ROADMAP §5).
+the RAM. What was left was generating more than one token per read of the
+weights: since 0.13.0 an **n-gram draft** taken from the same text proposes
+up to 3 tokens and the model verifies them together. It gives exactly the same
+answers (0 of 36 different) and, with temperature, the same distribution; it
+uses no extra RAM and runs
+3-4% faster, up to 13% when rewriting a text ([DECISIONES §50-52](DECISIONES.md)).
+A 0.5B draft is right 76% of the time but costs too much: it would take a
+0.1B one ([§48](DECISIONES.md)).
 
 What can move the ceiling most now is **weights as formulas** (ROADMAP §12):
 quantizing 8 weights at a time on the E8 lattice, compensating each group's
@@ -281,6 +298,15 @@ same as in F16, at 4.125 bits per weight**, and 9 of 15 at 3.125 against 7
 for Q3_K ([§46](DECISIONES.md)). It would weigh 14% less than in Q4_K_M without
 losing answers, but it still needs a kernel that reads it without losing
 speed: today's reads at half the speed of Q4_K ([§47](DECISIONES.md)).
+
+And **every new kernel is written in several languages and measured**, not
+only in Rust. In 0.13.0: Q5_0 and Q8_0 in Rust, C, assembly, Zig and Fortran
+—C ran at twice Rust's speed with the same algorithm, which uncovered a false
+dependency LLVM introduced; once fixed, Rust runs twice as fast
+([DECISIONES §56](DECISIONES.md))—; the tokenizer's Viterbi in Rust, C, Zig
+and Ada/SPARK, tied ([§57](DECISIONES.md)); and the entropy of the logits with
+an in-house exponential in Rust, C, Zig and Fortran, from 934 to 85 µs per
+token ([§58](DECISIONES.md)).
 
 Later on, as a separate project, **QCML** will be born (`.qcml`, *Quantum
 Compression for Machine Learning*): an in-house format that aims to **beat GGUF
@@ -327,6 +353,13 @@ COSXAMIX_BPE=modelos/daiss-8192.bpe cargo run --release --example create_daiss
 ```
 
 The tokenizer travels inside the model file.
+
+Since 0.13.0 there is a second in-house tokenizer, **unigram**
+(`src/unigram.rs`, SentencePiece's method: EM and pruning, with each word split
+by Viterbi over a trie). It compresses the same as the BPE (±1%) and a
+daiss-mini trained with it ties at 1,500 steps ([DECISIONES §54](DECISIONES.md));
+it stays an option with `COSXAMIX_VOCAB=unigram8192` in `train_daiss`, and the
+BPE remains the default.
 
 **Chavín** is the big model: `chavin-30b`, 29.5 B parameters, sized for a 16 GB
 machine. Models can now be written in k-quants, and it goes in Q2_K, 9.02 GB:
@@ -440,15 +473,21 @@ also be used commercially. `compare_models -- --qwen3` repeats it.
   row by row; a model takes 1.02-1.08x its disk size in RAM. What the engine
   asks for on top —activations, buffers, cache— peaks at ~150 MB on the 3B's
   first message, and 192 MB on Qwen3-4B ([DECISIONES §39](DECISIONES.md)).
-- **The attention cache is f16**, half of f32, and attention is split by token
-  and head: in the decode it ran on a single thread. Since 0.12.0, +9% decode
-  on the 3B and +27% on Qwen3-4B.
+- **The attention cache is Q8_0** since 0.13.0, with the keys balanced per
+  channel: 47% less than f16 at the same speed, with a KL of 0.0015 on the 3B
+  ([DECISIONES §53](DECISIONES.md)). Attention is split by token and head: in
+  the decode it ran on a single thread. Since 0.12.0, +9% decode on the 3B and
+  +27% on Qwen3-4B.
 - **Every tensor of a GGUF is validated when it is opened**: how many values,
   how many bytes, and that they fall inside the file, with no overflow. With
   the `ada` feature a rule proven with SPARK decides it
   ([DECISIONES §41](DECISIONES.md)).
-- **Speculative decoding** was implemented, measured and deleted in the candle
-  era; when it makes sense again is in the [ROADMAP](ROADMAP.md) §5.
+- **Speculative decoding** was deleted in the candle era and came back in
+  0.13.0 with an n-gram draft: exact and on by default
+  ([DECISIONES §50-52](DECISIONES.md)).
+- **Min-p 0.05 sampling** since 0.13.0: it scores 9.92 of 15 against 9.42 for
+  top-p, and costs 100 µs per token against up to 7.4 ms for top-p on flat
+  logits ([DECISIONES §55 and §58](DECISIONES.md)).
 
 ## Several languages, one single boundary
 
@@ -458,9 +497,9 @@ open to whichever language wins the measurement:
 | | what it brings | what's missing |
 |---|---|---|
 | **Zig** | one source covering x86-64, ARM64 and Android | nothing: it's already in |
-| **Assembly** | the fused Q4_K kernel on x86-64, first in the dispatcher with `asm_q4k` (1.04x-1.08x over intrinsics). The Q3_K one (`asm_q3k`) ties with intrinsics, bit for bit | the NEON body, `kernels/q4k_neon.s`, and measuring it on ARM |
-| **Fortran** | in with the `fortran` feature (`kernels/*.f90`, gfortran, `bind(C)` and no Fortran runtime): the microkernel of the f32 GEMM used by images and training. Four lines of loop from which gfortran emits the same 12 FMAs as 40 lines of intrinsics: on x86-64 it **ties** with Rust, bit for bit ([DECISIONES §37](DECISIONES.md)). On ARM64, where Rust only has the scalar one, it is the default, with the NEON gfortran generates | the ARM figure: the CI ARM64 job measures it without and with the feature; and a gfortran for Android |
-| **Ada / SPARK** | in with the `ada` feature (`ada/src/`, GNAT's gcc): the bounds of every tensor of a GGUF, with GNATprove proving that no computation overflows and that it says "valid" exactly when the rule holds (110 proof obligations, with gnatprove 14 and 16). Without the feature the same rule in Rust applies, and a test compares both ([DECISIONES §41](DECISIONES.md)) | a proven compute kernel; GNAT doesn't build for Android, so there the Rust rule always applies |
+| **Assembly** | the fused Q4_K kernel on x86-64, first in the dispatcher with `asm_q4k` (1.04x-1.08x over intrinsics). The Q3_K one (`asm_q3k`) ties with intrinsics, bit for bit. The Q8_0 one, generated by `scripts/gen_blocks32_asm.py`, beats Rust by 8% ([DECISIONES §56](DECISIONES.md)) | the NEON body, `kernels/q4k_neon.s`, and measuring it on ARM |
+| **Fortran** | in with the `fortran` feature (`kernels/*.f90`, gfortran, `bind(C)` and no Fortran runtime): the microkernel of the f32 GEMM used by images and training. Four lines of loop from which gfortran emits the same 12 FMAs as 40 lines of intrinsics: on x86-64 it **ties** with Rust, bit for bit ([DECISIONES §37](DECISIONES.md)). On ARM64, where Rust only has the scalar one, it is the default, with the NEON gfortran generates. Also Q5_0, Q8_0 and the entropy of the logits, to compare ([DECISIONES §56 and §58](DECISIONES.md)) | the ARM figure: the CI ARM64 job measures it without and with the feature; and a gfortran for Android |
+| **Ada / SPARK** | in with the `ada` feature (`ada/src/`, GNAT's gcc): the bounds of every tensor of a GGUF, with GNATprove proving that no computation overflows and that it says "valid" exactly when the rule holds (110 proof obligations, with gnatprove 14 and 16). Without the feature the same rule in Rust applies, and a test compares both ([DECISIONES §41](DECISIONES.md)). And since 0.13.0, the unigram tokenizer's Viterbi: proven never to read outside its arrays even if the trie is broken, at the same speed as Rust and C ([DECISIONES §57](DECISIONES.md)) | GNAT doesn't build for Android, so there the Rust copy always applies |
 | **C** | in with the `c` feature, built with `zig cc` and no libc. Per-function CPU extensions (`__attribute__((target))`), and on ARM a stable `vdotq_s32` — `sdot` — which Rust doesn't expose and Zig doesn't emit. On x86 its Q3_K loses 4% to Rust ([DECISIONES §21](DECISIONES.md)) | a phone measurement: on the CI ARM runner the `sdot` fused kernels win 2.4x (Q4_K) and 5.4x (Q3_K), and since 0.5.1 they are in the dispatcher |
 
 The risk in that isn't the languages: it's having **N different places** where
@@ -493,7 +532,7 @@ cargo test  --features asm_q4k  # the hand-written assembly kernels
 cargo test  --features asm_q3k  # the Q3_K kernel in assembly
 cargo test  --features c        # the C kernels (needs Zig, for `zig cc`)
 cargo test  --features fortran  # the Fortran one (needs gfortran)
-cargo test  --features ada      # the bounds rule proven with SPARK (needs GNAT)
+cargo test  --features ada      # what SPARK proves: bounds and Viterbi (needs GNAT)
 ```
 
 ### What the first kernel measured
