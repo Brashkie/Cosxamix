@@ -28,6 +28,31 @@ dialecto que Ollama para poder reemplazarlo sin tocar a quien lo llama.
 
 ---
 
+## La meta
+
+**Que un modelo de millones de parámetros, o de miles de millones, ocupe
+muchos menos MB sin volverse más tonto, y que corra con menos CPU.** Ultraligero
+en todo: disco, RAM, CPU y dependencias, hasta el límite del hardware.
+
+- **Menos MB por parámetro.** Buscar fórmulas que ya existen (redes como E8,
+  diccionarios, la Hessiana de GPTQ) y crear las propias, y medirlas contra
+  F16 y contra los formatos de GGUF. La meta es la calidad de F16 con muchos
+  menos bits: hoy E8 residual iguala al F16 en la batería del 3B con 4,125
+  bits por peso, un 14% menos que Q4_K_M ([DECISIONES §46](DECISIONES.md)).
+- **Más rendimiento.** Que un formato más chico se lea al menos tan rápido
+  como el que reemplaza; si no, no sirve.
+- **Menos CPU.** No solo menos tiempo de reloj: menos trabajo total, para
+  cuantizar, para generar y para entrenar. En la 0.14.0, cuantizar con la
+  Hessiana pasó de 3.310 a 1.538 s de CPU con la misma calidad
+  ([§63](DECISIONES.md)).
+- **En varios lenguajes.** Cada kernel nuevo se escribe también en
+  ensamblador, C, Zig, Fortran y Ada, y se mide contra Rust.
+
+Lo que se gane acá va después a **QCML**, el formato propio que quiere superar
+a GGUF en todo (ver [Lo que sigue](#lo-que-sigue)).
+
+---
+
 ## Por qué existe, y qué NO es
 
 Hay un malentendido que conviene sacar del medio antes de escribir una línea:

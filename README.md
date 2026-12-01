@@ -33,6 +33,30 @@ translated entry point.
 
 ---
 
+## The goal
+
+**Make a model with millions of parameters, or billions, take far fewer MB
+without getting dumber, and run it on less CPU.** Ultra-light in everything:
+disk, RAM, CPU and dependencies, up to the limit of the hardware.
+
+- **Fewer MB per parameter.** Find formulas that already exist (lattices like
+  E8, codebooks, GPTQ's Hessian) and create new ones, and measure them against
+  F16 and GGUF's formats. The target is F16 quality at far fewer bits: today
+  residual E8 matches F16 on the 3B battery at 4.125 bits per weight, 14% less
+  than Q4_K_M ([DECISIONES §46](DECISIONES.md)).
+- **More performance.** A smaller format has to read at least as fast as the
+  one it replaces, or it's no use.
+- **Less CPU.** Not just less wall time: less total work, for quantizing,
+  generating and training. In 0.14.0, quantizing with the Hessian went from
+  3,310 to 1,538 CPU seconds at the same quality ([§63](DECISIONES.md)).
+- **In several languages.** Every new kernel is also written in assembly, C,
+  Zig, Fortran and Ada, and measured against Rust.
+
+What is gained here then goes into **QCML**, the project's own format that aims
+to beat GGUF at everything (see [What's next](#whats-next)).
+
+---
+
 ## Why it exists, and what it is NOT
 
 There's a misunderstanding worth clearing up before writing a single line:
