@@ -186,6 +186,15 @@ fn equilibrar_claves() -> bool {
     *E.get_or_init(|| std::env::var_os("COSXAMIX_KV_SIN_EQUILIBRIO").is_none())
 }
 
+/// Cuántos tokens tiene que traer el primer prefill para fijar con ellos la
+/// escala por canal de las claves. Con menos, el máximo de cada canal no dice
+/// nada: con un solo token, un canal que ahí valía casi cero queda con una
+/// escala ínfima, después se dispara y se come la precisión de su bloque (en
+/// el 0,5B, KL 1,27 contra 0,11, midiendo de a un token; DECISIONES §61). Ese
+/// caché queda sin equilibrar, que es lo que medía 0,0255 en la §53. 16 es el
+/// primer prefill más corto que midió la §53.
+const TOKENS_PARA_EQUILIBRAR: usize = 16;
+
 /// En qué formato van las claves y los valores del caché.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormatoKv {
@@ -278,8 +287,16 @@ impl Cache {
             // multiplicar `q` por lo mismo deja el producto igual. La escala
             // sale de los tokens del primer prefill y queda fija; los dos
             // canales que RoPE gira juntos (j y j + mitad) comparten la suya.
+            // Si el primer prefill es corto, la escala es 1 y queda así: no
+            // se puede cambiar después sin rehacer lo que ya se guardó.
+            let dim_kv = self.dim_kv;
+            if self.ek[capa].is_empty()
+                && equilibrar_claves()
+                && k.len() < TOKENS_PARA_EQUILIBRAR * dim_kv
+            {
+                self.ek[capa] = vec![1.0; dim_kv];
+            }
             if self.ek[capa].is_empty() && equilibrar_claves() {
-                let dim_kv = self.dim_kv;
                 // El máximo de cada canal. Probadas y peores en la KL: la raíz
                 // de la media de los cuadrados, y el máximo con un piso en la
                 // mediana de la cabeza (DECISIONES §53).
@@ -1458,6 +1475,38 @@ mod tests {
         assert_eq!(c.k[0].len(), 9);
         assert_eq!(c.vq[1].len(), 102);
         assert_eq!((&c.k, &c.vq), (&p.k, &p.vq));
+    }
+
+    /// Un primer prefill de un token no fija la escala de las claves con su
+    /// máximo (DECISIONES §61): la deja en 1. Con 16 tokens, sí.
+    #[test]
+    fn un_prefill_corto_no_equilibra_las_claves() {
+        let nuevo = || Cache {
+            k: vec![Vec::new()],
+            v: vec![Vec::new()],
+            kq: vec![Vec::new()],
+            vq: vec![Vec::new()],
+            q8_k: true,
+            q8_v: true,
+            ek: vec![Vec::new()],
+            dim_cabeza: 32,
+            dim_kv: 32,
+            largo: 0,
+        };
+        let fila =
+            |t: usize| -> Vec<f32> { (0..32).map(|j| ((t * 7 + j) % 11) as f32 - 5.0).collect() };
+        let mut corto = nuevo();
+        corto.agregar(0, &fila(0), &fila(0)).unwrap();
+        assert_eq!(corto.escala_claves(0), Some(&[1.0f32; 32][..]));
+        // Lo que llega después no la cambia.
+        let resto: Vec<f32> = (1..20).flat_map(fila).collect();
+        corto.agregar(0, &resto, &resto).unwrap();
+        assert_eq!(corto.escala_claves(0), Some(&[1.0f32; 32][..]));
+
+        let mut largo = nuevo();
+        let todo: Vec<f32> = (0..16).flat_map(fila).collect();
+        largo.agregar(0, &todo, &todo).unwrap();
+        assert!(largo.escala_claves(0).unwrap().iter().any(|e| *e != 1.0));
     }
 
     #[test]

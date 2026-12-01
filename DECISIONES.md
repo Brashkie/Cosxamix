@@ -71,6 +71,11 @@ lo que había, o por habilitar una plataforma donde no había nada.
 | 56 | Q5_0 y Q8_0 en cinco lenguajes | C iba al doble que los intrínsecos de Rust con el mismo algoritmo: una dependencia falsa que puso LLVM; arreglada, Rust al doble; el forward no cambia (RAM) |
 | 57 | El Viterbi del unigram sobre un trie, en Rust, C, Zig y Ada/SPARK | 2,1 veces más rápido que con `HashMap`, los mismos tokens; los cuatro empatan, y el de SPARK tiene demostrado que no lee fuera de los arreglos |
 | 58 | La entropía de los logits en Rust, C, Zig y Fortran | una exponencial propia en f32: de 934 a 85 µs por token en Rust; C 122, Zig 140, Fortran 212 |
+| 59 | El kernel de E8, otra vez: era la caché | con el diccionario en L1 el kernel en enteros va 2,2x; dos etapas de 4.096 puntos (32 KB) leen a 0,74-1,02x de Q4_K en frío; `vpgatherdq`, peor |
+| 60 | Dos etapas de diccionarios de 4.096 puntos aprendidos | 10% menos error en los pesos que E8 residual en las raíces, pero 15% más KL en el 0,5B (0,241 contra 0,210); queda como opción más rápida, no más fiel |
+| 61 | El caché en Q8_0 con un primer prefill de un token | el equilibrio de las claves se fijaba con el máximo de un solo token: KL 1,27 en vez de 0,11 en el 0,5B midiendo de a un token; ahora hace falta un primer prefill de 16 |
+| 62 | La Hessiana amortiguada, y una fila rota | con λ = 0,01 (el de GPTQ) la compensación sobreajusta a la calibración: una fila de `ffn_up` rompía los diccionarios (KL 0,995); con λ = 0,1 E8 residual baja de 0,2305 a 0,1898 y los diccionarios quedan en 0,212-0,214 |
+| 63 | Cuantizar con menos CPU, y la búsqueda en diccionario en siete copias | E8 residual en el 0,5B de 3.310 a 1.538 s de CPU (−54%) y los diccionarios de 1.515 a 588 s de reloj, con la misma KL; el kernel de búsqueda va 3,3x en ensamblador, 3,1x en Zig, 3,0x en C, 2,6x en Rust, 2,1x en Fortran y 1,7x en Ada |
 | A-D | [las cuatro investigaciones recibidas](#apéndice-las-investigaciones-recibidas-una-por-una) | qué se tomó de cada una |
 
 ---
@@ -3887,6 +3892,267 @@ planos —los de esta prueba son normales de desvío 2— **top-p 0,9 cuesta 7,4
 ms**, porque los 1.024 candidatos no juntan la masa y ordena el vocabulario
 entero. Con logits reales pasa menos, pero es otra razón para min-p.
 
+## 59. El kernel de E8, otra vez: lo que frena es la caché
+
+La §47 concluyó que el diccionario no era el problema, porque con el patrón
+y los signos en L1 la versión **en f32** daba casi lo mismo que con los 455
+KB. En la versión **en enteros**, que es la que sirve, no se había probado.
+`examples/measure_e8_kernel.rs` ahora la mide con los mismos índices
+llevados a los primeros 512 puntos (4 KB, en L1), con la máquina libre:
+
+| 3B, 2048 → 11008, decode | caliente, ms | frío, ms | contra Q4_K en frío |
+|---|---:|---:|---:|
+| Q4_K, el del motor | 0,27-0,35 | 0,45-0,51 | 1 |
+| E8 doble en enteros, diccionario de 455 KB (la §47) | 0,80-0,98 | 0,97-1,22 | 0,40-0,49x |
+| el mismo, índices en L1 (4 KB) | 0,37-0,54 | 0,54-0,60 | 0,79-0,88x |
+| el mismo, recolección con `vpgatherdq` | 1,78 | 1,57 | 0,31x |
+| **dos etapas de 4.096 puntos (32 KB)** | 0,56 | **0,50-0,61** | **0,74-1,02x** |
+| tres etapas, 12 + 12 + 8 bits | 0,78 | 0,85 | 0,57x |
+
+- **El diccionario sí era el problema en enteros**: con todo en L1 va 2,2
+  veces más rápido. Cada punto es una carga que depende de otra (el índice),
+  y con 455 KB casi todas fallan en L2.
+- **La recolección de AVX2 es peor**: `vpgatherdq` cuesta más en esta CPU
+  que cuatro cargas y tres inserciones. Descartada.
+- **Dos etapas de 4.096 (12 + 12 bits)** caben en L1 y L2, y en frío leen
+  entre 0,74 y 1,02 de Q4_K según la corrida. Son 3 bits por peso más las
+  escalas, **3,125**, los mismos que E8 residual en las raíces (16 + 8, que
+  sacó 9/15 en el 3B, §46). Tres etapas suman cargas y no ganan.
+
+Lo que falta para que entre al formato es la calidad: cuantizar con dos
+etapas en la bola de 4.096 —con la Hessiana, como en la §46— y medir KL en el
+0,5B y la batería en el 3B contra 16 + 8. Si da lo mismo o mejor, es un
+formato de 3,125 bits que lee a la velocidad de Q4_K. Se midió en la §60.
+
+## 60. Dos etapas de 4.096 puntos: menos error en los pesos, más KL
+
+Los 4.096 puntos de cada etapa no salen de las capas de E8 (1 + 240 + 2.160
+= 2.401, y la siguiente tiene 6.720), así que se probaron armados y
+**aprendidos**. `src/codebook.rs` guarda un diccionario como lista de puntos
+y busca el más cercano exacto, `‖x − c‖² = ‖x‖² − 2·x·c + ‖c‖²`, con los
+puntos por coordenada para que vaya en vectores; en la métrica de la
+Hessiana es la misma cuenta con `G·x` y `c·G·c / 2`, también exacta. Lloyd
+(k-medias) los entrena sobre un millón de grupos gaussianos.
+`lattice::cuantizar_con_hessiana` acepta etapas de E8 o de diccionario, y
+`e8_con_hessiana` es el caso de E8.
+
+**La criba** (`examples/measure_codebook.rs`): 24 bits por grupo, escalas
+f16 por bloque, sin la Hessiana. Error relativo de los pesos:
+
+| esquema | gaussianas | 5 matrices del 0,5B, giradas |
+|---|---:|---:|
+| E8 residual en las raíces (16 + 8, §46) | 0,0324 | 0,0311-0,0323 |
+| E8 con norma² ≤ 4 (2.401 puntos), dos etapas | 0,0376 | 0,0367-0,0376 |
+| los primeros 4.096 de E8, dos etapas | 0,0320 | 0,0308-0,0319 |
+| E8 + ¼, los 4.096 más cercanos al origen | 0,0301 | 0,0292-0,0302 |
+| Lloyd desde gaussianas, el mismo en las dos | 0,0296 | 0,0288-0,0297 |
+| **Lloyd desde E8 + ¼, y la segunda sobre su residuo** | **0,0290** | **0,0282-0,0291** |
+| lo mismo con los puntos en i8, como los leería el kernel | 0,0294 | 0,0286-0,0294 |
+
+Una etapa sola en gaussianas: 0,169, contra 0,125 de la cota de Shannon a
+1,5 bits por número. Llevar los puntos a i8 no pierde nada.
+
+**El modelo entero** (`measure_lattice -- simular ... v12hsm`, el par de
+`codebook::par_12`, en secuencia y en la métrica, la calibración de la §46),
+con el caché en f16 como en la §46:
+
+| 0,5B | bits por peso | error de la salida | KL fotosíntesis | KL Quijote | KL de los dos |
+|---|---:|---:|---:|---:|---:|
+| **E8 residual en las raíces** | 3,125 | 0,0051 | **0,318** | **0,174** | **0,210** |
+| dos diccionarios de 12 bits | 3,125 | 0,0050 | 0,361 | 0,202 | 0,241 |
+| Q3_K | 3,44 | — | 0,577 | 0,449 | 0,481 |
+
+- **Menos error en los pesos no fue menos KL.** Con la Hessiana el error de
+  la salida casi empata (0,0050 contra 0,0051), y la KL sale un 15% peor. La
+  primera etapa de E8 tiene 16 bits y llega a norma² 10; el diccionario
+  aprendido sobre gaussianas cubre peor las colas, que son pocos pesos y
+  pesan en la KL más que en el error medio. Es una hipótesis: no se midió.
+- Las dos le ganan de lejos a Q3_K con menos bits.
+- **Queda como la opción rápida, no la fiel**: E8 residual lee a 0,40-0,49x
+  de Q4_K (§59); los diccionarios de 12 bits, a 0,74-1,02x, con 15% más KL.
+  No entra al formato todavía.
+
+(La §62 lo vuelve a medir con la Hessiana más amortiguada: 0,214 contra
+0,190, la misma conclusión.)
+
+Lo que sigue para cerrarle la diferencia, a probar: entrenar los
+diccionarios sobre los objetivos reales ya compensados por la Hessiana y no
+sobre gaussianas; darle a la primera etapa más puntos lejos del origen
+(colas); y entrenar las dos etapas juntas, alternando.
+
+## 61. El caché en Q8_0 y el primer prefill de un token
+
+Midiendo la §60, todas las KL del 0,5B salieron de 3 a 6 veces más altas
+que en la §46 (Q4_K: 1,27 en vez de 0,106, y el token más probable igual
+solo en el 29-36%). Con `COSXAMIX_KV=f16` volvió a 0,1059: era **el caché
+en Q8_0 de la 0.13.0**.
+
+La §53 equilibra las claves por canal con el máximo de cada canal **en el
+primer prefill**, y esa escala queda fija. La §53 lo midió con primeros
+prefills de 16 y 64 tokens. `measure_lattice -- kl` pasa los textos de a un
+token: el máximo sale de un solo token, un canal que ahí valía casi cero
+queda con escala ínfima, y en los tokens siguientes `k / s` se dispara en
+ese canal y se come la precisión de su bloque de 32.
+
+**El arreglo** (`forward::TOKENS_PARA_EQUILIBRAR`): si el primer prefill
+trae menos de 16 tokens, la escala de ese caché queda en 1 —sin equilibrar—
+y no cambia después, porque lo ya guardado está dividido por ella. Un test
+(`un_prefill_corto_no_equilibra_las_claves`) lo fija.
+
+| 0,5B, Q4_K contra el F16, de a un token | KL de los dos textos |
+|---|---:|
+| caché en f16 | 0,1059 |
+| Q8_0, equilibrio con el primer token (0.13.0) | 1,2729 |
+| Q8_0 sin equilibrar (`COSXAMIX_KV_SIN_EQUILIBRIO`) | 0,1091 |
+| **Q8_0 con el arreglo** | **0,1091** |
+
+En el bot el primer prefill es el system y la plantilla, mucho más de 16
+tokens, así que el uso normal no lo tocaba; sí cualquier caché que arranque
+de a un token.
+
+## 62. La Hessiana amortiguada, y una fila rota
+
+Los diccionarios de 12 bits **sin** la métrica de la Hessiana (`v12hs`) dieron
+KL 0,995 en el 0,5B, cuando su error medio de la salida era el más bajo. Para
+encontrar qué fallaba, `measure_lattice -- mezclar base otro destino trozos`
+copia un modelo y le cambia solo las matrices cuyo nombre contiene alguno de
+los trozos. Sobre E8 residual, cambiando de a un tipo: solo `ffn_up` subía la
+KL (1,18; las demás, 0,205-0,236); de a capa, solo **`blk.11.ffn_up`**
+(1,23). Ahí, una sola fila de 4.864, la 4052, tenía error 19,6 veces su
+norma: su primer bloque reconstruido valía 54 veces el original.
+
+**La causa: la compensación sobreajusta.** La compensación de cada grupo
+resuelve `c · M_BB = acc`, con `H + λ·media(diag)·I = M Mᵀ`. Con 8 trozos de
+calibración, en las columnas donde la activación casi no aparece `H` es casi
+cero, y la compensación que pide es grande. Sobre esos 8 trozos el error
+queda chico; en cualquier otro texto, no. El bloque 0 es el último que se
+cuantiza y el que más compensación acumula.
+
+**Primer intento, un tope** (`lattice::TOPE_COMPENSACION`): que el objetivo
+compensado de un peso no se aleje del original más de tantos RMS de su fila.
+Con 3 la fila se arregla, pero también recorta 13 compensaciones legítimas
+de E8 en `blk.0/10.attn_output` y `blk.5.ffn_down`, y su KL sube de 0,2305 a
+0,2595; con 10, E8 no recorta nada y la fila sigue rota: sus compensaciones
+quedaban entre 3 y 10 RMS, pero se iban sumando. Queda en 10, como red de
+seguridad.
+
+**El arreglo: amortiguar más** (`lattice::AMORTIGUADO`). GPTQ usa λ = 0,01.
+El 0,5B, con la misma calibración y el caché en f16:
+
+| E8 residual en las raíces (3,125 bits) | error de la salida en la calibración | KL de los dos textos |
+|---|---:|---:|
+| λ = 0,01 | 0,0051 | 0,2305 |
+| λ = 0,03 | 0,0056 | 0,2037 |
+| **λ = 0,1** | 0,0071 | **0,1898** |
+| λ = 0,3 | 0,0100 | 0,2065 |
+| λ = 1 | 0,0153 | 0,2147 |
+
+El error sobre la calibración sube con λ y la KL en texto nuevo baja hasta
+0,1: es el sobreajuste. Con λ = 0,1, los tres esquemas:
+
+| 0,5B, 3,125 bits por peso | λ = 0,01 | λ = 0,1 |
+|---|---:|---:|
+| **E8 residual en las raíces** | 0,2305 | **0,1898** |
+| dos diccionarios de 12 bits, sin la métrica | 0,9951 | 0,2119 |
+| dos diccionarios de 12 bits, en la métrica | 0,2414 | 0,2139 |
+
+- **E8 residual sigue siendo el más fiel**, ahora con un 13% menos de KL
+  que los diccionarios; la §60 queda igual, con cifras nuevas.
+- **La KL de 602 tokens es sensible a pocos pesos**: los 12-13 recortes del
+  tope en 3 la movieron 0,02-0,03, para arriba en E8 y para abajo en los
+  diccionarios. Diferencias de ese tamaño entre esquemas no alcanzan para
+  decidir.
+- **La calibración ahora es fija.** Leía los primeros 8.000 bytes de
+  `README.es.md` y 5.000 de `src/forward.rs`, que cambian con cada edición:
+  el mismo E8 residual dio 0,2098 el 27/11 y 0,2305 el 30/11. Desde ahora
+  salen de copias en `modelos/corpus/calibration-readme.txt` y
+  `calibration-code.txt`, que se escriben la primera vez y no cambian más.
+- Falta volver a medir el 3B con λ = 0,1 (la §46 es con 0,01).
+
+## 63. Cuantizar con menos CPU, y la búsqueda en diccionario en siete copias
+
+Cuantizar el 0,5B con la Hessiana usaba toda la CPU varios minutos (E8
+residual) o media hora (los diccionarios de 12 bits). La meta es la misma
+calidad con menos trabajo, no solo menos reloj. `measure_lattice -- simular`
+ahora imprime los segundos de cada fase, y la CPU total se midió con el
+tiempo de proceso de Windows, con prioridad baja.
+
+**1. El diagnóstico era casi tanto como cuantizar.** Por cada matriz se
+cuantizaba también con E8 sin la Hessiana y se medían dos errores de la
+salida, cada uno con dos sgemm de `n × k × k` (la energía de `w` se calculaba
+dos veces). Ahora la energía de `w` se calcula una vez
+(`lattice::energia_en_salida`, `error_contra`) y lo de E8 sin la Hessiana
+solo con `COSXAMIX_DIAGNOSTICO=1`: de 131 a 13 s.
+
+**2. La escala de cada bloque, con muchas menos búsquedas.** Era casi toda la
+CPU: 15 búsquedas por grupo y etapa en los diccionarios (5 escalas de
+partida × 2 vueltas de cuadrados mínimos + el error al final) y 56
+decodificaciones en E8 residual (una grilla de 24 escalas en la primera
+etapa y 32 en la segunda). Ahora cada búsqueda, con la escala ya en f16,
+da a la vez el error de esa escala y la siguiente (`Σ x·q / Σ q·q`, con las
+mismas asignaciones), y gana la de menor error de todas las probadas
+(`Diccionario::escala_con`, `lattice::escala_e8_als`). Error relativo de los
+pesos, dos etapas, en `blk.3.attn_v` y `blk.20.ffn_up` del 0,5B:
+
+| escala | búsquedas por grupo | `attn_v` | `ffn_up` |
+|---|---:|---:|---:|
+| diccionarios, la de antes | 15 | 0,02826 | 0,02840 |
+| diccionarios, desde 1 escala, hasta 4 vueltas | ≤ 4 | 0,02837 | 0,02850 |
+| E8 residual, la grilla de antes | 56 | 0,03130 | 0,03162 |
+| **E8 residual, desde 2 escalas, 3 vueltas por etapa** | 12 | **0,03121** | **0,03159** |
+
+En E8 empata o gana con un quinto de las decodificaciones; en los
+diccionarios pierde un 0,35% con un cuarto de las búsquedas.
+
+**3. La búsqueda en el diccionario, por lotes y en siete copias**
+(`src/kernels/codebook.rs`). Los grupos de un bloque se buscan juntos. El
+contrato fija el orden de las cuentas —`s = −medio`, después una FMA por
+coordenada de la 0 a la 7, y en empate el índice menor—, así que todas las
+copias dan **los mismos índices**, no parecidos (un test lo comprueba). Va de
+a 64 puntos: 8 acumuladores independientes con las coordenadas por fuera,
+para que las cadenas de FMA no se esperen, y el máximo de cada carril en dos
+cadenas. Un hilo, 4.096 puntos, máquina libre:
+
+| copia | µs por consulta | contra la de antes |
+|---|---:|---:|
+| Rust portable, la de antes | 4,92 | 1x |
+| **ensamblador** (`kernels/codebook_avx2_*.s`, generado) | **1,47** | **3,34x** |
+| Zig (`@Vector`, `@mulAdd`) | 1,57 | 3,14x |
+| C (intrínsecos) | 1,62 | 3,04x |
+| Rust (intrínsecos) | 1,87 | 2,63x |
+| Fortran | 2,36 | 2,09x |
+| Ada | 2,91 | 1,69x |
+
+- El ensamblador lleva `t = −s` con `vfnmadd` (el redondeo es simétrico, así
+  que da exactamente lo mismo) y no niega `medio`; difunde `y` desde la
+  memoria en cada coordenada y deja los 16 registros para los acumuladores
+  y los mínimos.
+- **Fortran y Ada** comparten el compilador de fondo (GCC 16) y los dos
+  empezaron escalares (21-23 µs): dentro del bucle de las consultas GCC
+  desarmaba los bucles de 64 y después no los vectorizaba ("complicated
+  access pattern"). Separados en subrutinas sin inline vectorizan; el máximo
+  vectoriza con las dos cadenas en arreglos separados (y en Ada con
+  `pragma Loop_Optimize (No_Unroll, Vector)`). Ada no va en SPARK: el
+  contrato rellena el diccionario con puntos de `medio = +∞`, y SPARK no
+  admite infinitos.
+- La búsqueda de E8 en la métrica (los 240 vecinos) hace los 240 productos a
+  la vez, con las raíces por coordenada y las mismas sumas en el mismo
+  orden: el modelo sale idéntico byte a byte.
+
+**El modelo entero** (0,5B, caché en f16):
+
+| | CPU total | KL de los dos textos |
+|---|---:|---:|
+| E8 residual (`e8r3hsm`), al empezar | 3.310 s | 0,1898 |
+| sin el diagnóstico completo y con las raíces vectorizadas | 2.291 s | idéntico byte a byte |
+| **con la escala nueva de E8** | **1.538 s** | 0,1963 |
+| diccionarios de 12 bits (`v12hsm`), al empezar | 1.515 s de reloj | 0,2139 |
+| **con el kernel y la escala nueva** | **588 s de reloj** | 0,2170 |
+
+Las KL se mueven dentro de lo que mueven 12 pesos (±0,03, §62). Lo que queda
+pesa parecido entre juntar las Hessianas, factorizarlas, cuantizar y pasar
+la capa.
+
 ## Cifras que hubo que corregir
 
 Se listan porque una cifra mal medida dirige el trabajo hacia el lado
@@ -3894,6 +4160,10 @@ equivocado, y todas estas lo hicieron un rato.
 
 | se dijo | era | por qué |
 |---|---|---|
+| los diccionarios de 12 bits sin la métrica rompen el modelo (KL 0,995) | una sola fila rota por la compensación; con λ = 0,1 dan 0,212 | el amortiguado de GPTQ, 0,01, sobreajusta a los 8 trozos de calibración (§62) |
+| E8 residual en el 0,5B: KL 0,210 | 0,2305 con la calibración de hoy, y 0,1898 con λ = 0,1 | la calibración leía archivos del repo que cambian con cada edición (§62) |
+| KL del 0,5B de 1,23 a 1,69 en las cuantizaciones de 3 y 4 bits | 0,11 a 0,48, las de la §46 | el caché en Q8_0 fijaba el equilibrio de las claves con un solo token (§61) |
+| el diccionario de E8 no frena el kernel: en L1 da casi lo mismo | en enteros, con el diccionario en L1 va 2,2 veces más rápido | se probó en la versión en f32, donde manda la conversión, y no en la de enteros (§59) |
 | los kernels de Q5_0 y Q8_0 de la §49 están al límite: 18,4 GB/s en el forward | por núcleo iban a la mitad de lo que podían, por una dependencia falsa que puso LLVM; en el forward no se veía porque manda la RAM | solo había una copia, en Rust; la de C, con el mismo algoritmo, fue al doble (§56) |
 | el unigram hace que daiss aprenda mejor: 1,759 contra 1,848 bits por byte | a 10 minutos sí; a 1.500 pasos empata (1,686 contra 1,670 en todo el texto de prueba) | se midió temprano en la curva, donde el unigram va adelante (§54) |
 | las claves en Q8_0 fallan con cabezas de 64 y van bien con las de 128 | el 1,5B tiene cabezas de 128 y perdía (KL 0,0079); lo que manda son los canales atípicos, y equilibrarlos lo arregla | la regla salía de tres modelos; el cuarto la tiró (§53) |

@@ -11,9 +11,10 @@
 //!
 //! Y el modelo entero, que es lo que decide:
 //!
-//!     measure_lattice -- simular origen-f16.gguf destino.gguf (e8|e8h|e8hs|e8hm|e8hsm|e8r3hsm|e8r4hsm|q2k|q3k|q4k)
+//!     measure_lattice -- simular origen-f16.gguf destino.gguf (e8|e8h|e8hs|e8hm|e8hsm|e8r3hsm|e8r4hsm|v12hs|v12hsm|q2k|q3k|q4k)
 //!     measure_lattice -- kl original.gguf otro.gguf [otro2.gguf ...]
 //!     measure_lattice -- conversar origen-f16.gguf modelos/corpus/chat.txt
+//!     measure_lattice -- mezclar base.gguf otro.gguf destino.gguf ffn_up [attn_v ...]
 //!
 //! `simular` escribe una copia en F16 donde cada matriz de las capas pasó por
 //! el esquema y volvió: el motor la corre tal cual, sin kernel nuevo, y se
@@ -23,8 +24,10 @@
 //! `e8h` es E8 girado **mirando la Hessiana** (DECISIONES §42): corre el
 //! modelo original sobre un texto de calibración, suma `Xᵀ X` de la entrada
 //! de cada matriz, y cuantiza compensando el error de cada grupo en los que
-//! faltan. Por cada matriz imprime el error de la salida de la capa con y sin
-//! la Hessiana. `COSXAMIX_CALIBRACION` es cuántos trozos de 512 tokens usa
+//! faltan. Por cada matriz imprime el error de la salida de la capa; con
+//! `COSXAMIX_DIAGNOSTICO=1`, también el de E8 sin la Hessiana, para comparar
+//! (cuesta casi lo mismo que cuantizar, DECISIONES §63). Al final, los
+//! segundos de cada fase. `COSXAMIX_CALIBRACION` es cuántos trozos de 512 tokens usa
 //! (8 por defecto). Con `COSXAMIX_CHAT=archivo`, la mitad de los trozos sale
 //! de ese archivo: las conversaciones que escribe `conversar`, donde el mismo
 //! modelo contesta preguntas variadas con la plantilla de chat (§44).
@@ -40,12 +43,22 @@
 //! punto, con su propia escala, cuantiza lo que deja el primero. En la bola
 //! de las 240 raíces son 3,125 bits por peso; en la grande, 4,125.
 //!
+//! `v12hsm` son **dos etapas de 12 bits** (DECISIONES §60): cada una, un
+//! diccionario de 4.096 puntos aprendido con Lloyd (`codebook::par_12`), los
+//! mismos 3,125 bits que `e8r3hsm` pero con un diccionario que entra en L1.
+//! `v12hs`, lo mismo sin la métrica (el punto más cercano en la euclídea).
+//!
+//! `mezclar` copia `base` con las matrices cuyo nombre contiene alguno de los
+//! trozos dados sacadas de `otro` (los dos con la misma forma): sirve para
+//! ver qué tipo de matriz es el que le sube la KL a un esquema (§62).
+//!
 //! `kl` mide la divergencia KL media, token por token, de `otro` contra
 //! `original` sobre dos textos en español: uno corto y común, y un tramo del
 //! Quijote que la calibración no toca.
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Instant;
 
 use rayon::prelude::*;
 
@@ -219,13 +232,35 @@ fn calibracion(tok: &TokenizadorJson, trozos: usize) -> Result<Vec<Vec<u32>>, St
         }
         fuentes.push(quijote[a..b].to_string());
     }
-    for (ruta, largo) in [("README.es.md", 8_000), ("src/forward.rs", 5_000)] {
-        let t = leer(ruta)?;
-        let mut b = largo.min(t.len());
-        while !t.is_char_boundary(b) {
-            b += 1;
-        }
-        fuentes.push(t[..b].to_string());
+    // El README y el código salen de una copia congelada en el corpus: la
+    // primera vez se copia lo que hay en el repo y después queda fija, porque
+    // con cada edición la calibración cambiaba y el mismo esquema daba otra
+    // KL (0,2098 contra 0,2305 en el 0,5B; DECISIONES §62).
+    for (ruta, copia, largo) in [
+        (
+            "README.es.md",
+            "modelos/corpus/calibration-readme.txt",
+            8_000,
+        ),
+        (
+            "src/forward.rs",
+            "modelos/corpus/calibration-code.txt",
+            5_000,
+        ),
+    ] {
+        let t = match std::fs::read_to_string(copia) {
+            Ok(t) => t,
+            Err(_) => {
+                let t = leer(ruta)?;
+                let mut b = largo.min(t.len());
+                while !t.is_char_boundary(b) {
+                    b += 1;
+                }
+                std::fs::write(copia, &t[..b]).map_err(|e| format!("{copia}: {e}"))?;
+                t[..b].to_string()
+            }
+        };
+        fuentes.push(t);
     }
     let mut texto = Vec::new();
     // Se reparten: un trozo de cada fuente por vuelta, hasta juntar los pedidos.
@@ -262,11 +297,27 @@ struct Calibrador {
     metrica: bool,
     /// La bola de la segunda etapa, en E8 residual.
     residuo: Option<f32>,
+    /// Dos etapas de diccionarios de 12 bits, en lugar de E8.
+    doce: bool,
     /// La capa preparada, y los bytes en F16 de sus matrices.
     capa: Option<usize>,
     listos: HashMap<String, Vec<u8>>,
     sumas: (f64, f64, usize),
+    /// Lo que valía [`lattice::RECORTES`] después de la matriz anterior.
+    recortes: usize,
+    /// Segundos por fase: juntar las Hessianas, factorizarlas, cuantizar,
+    /// el diagnóstico (E8 sin la Hessiana y los dos errores de la salida) y
+    /// pasar los estados por la capa.
+    tiempos: [f64; 5],
 }
+
+const FASES: [&str; 5] = [
+    "juntar las Hessianas",
+    "factorizarlas",
+    "cuantizar",
+    "diagnóstico",
+    "pasar la capa",
+];
 
 impl Calibrador {
     fn nuevo(
@@ -275,6 +326,7 @@ impl Calibrador {
         secuencial: bool,
         metrica: bool,
         residuo: Option<f32>,
+        doce: bool,
     ) -> Result<Self, String> {
         let estados = trozos
             .iter()
@@ -286,14 +338,18 @@ impl Calibrador {
             secuencial,
             metrica,
             residuo,
+            doce,
             capa: None,
             listos: HashMap::new(),
             sumas: (0.0, 0.0, 0),
+            recortes: 0,
+            tiempos: [0.0; 5],
         })
     }
 
     /// Las Hessianas de la capa `i`, ya factorizadas (en el espacio girado).
-    fn hessianas(&self, i: usize) -> Result<HashMap<Entrada, (usize, Vec<f32>)>, String> {
+    fn hessianas(&mut self, i: usize) -> Result<HashMap<Entrada, (usize, Vec<f32>)>, String> {
+        let t0 = Instant::now();
         let mut h: HashMap<Entrada, Hessiana> = HashMap::new();
         for x in &self.estados {
             let mut x = x.clone();
@@ -312,9 +368,19 @@ impl Calibrador {
             self.modelo
                 .pasar_capa(i, &mut x, &mut cache, Some(&mut ver))?;
         }
-        h.into_iter()
-            .map(|(e, h)| Ok((e, (h.k, h.factor(0.01)?))))
-            .collect()
+        // `COSXAMIX_LAMBDA` cambia el amortiguado, para comparar.
+        let lambda = std::env::var("COSXAMIX_LAMBDA")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(lattice::AMORTIGUADO);
+        self.tiempos[0] += t0.elapsed().as_secs_f64();
+        let t1 = Instant::now();
+        let f = h
+            .into_iter()
+            .map(|(e, h)| Ok((e, (h.k, h.factor(lambda)?))))
+            .collect();
+        self.tiempos[1] += t1.elapsed().as_secs_f64();
+        f
     }
 
     /// Cuantiza las matrices de la capa `i` y pasa los estados por ella: con
@@ -337,22 +403,53 @@ impl Calibrador {
             let b = lattice::bloque_para(k);
             let s = lattice::signos(b);
             lattice::girar(&mut girada, b, &s);
-            let mut sin = girada.clone();
-            sin.par_chunks_mut(b).for_each(lattice::bloque_e8);
+            let t2 = Instant::now();
             let mut con = girada.clone();
-            lattice::e8_con_hessiana(&mut con, n, k, m, b, self.metrica, self.residuo);
-            let es = lattice::error_en_salida(&girada, &sin, k, m);
-            let ec = lattice::error_en_salida(&girada, &con, k, m);
+            if self.doce {
+                let (d1, d2) = cosxamix::codebook::par_12();
+                lattice::cuantizar_con_hessiana(
+                    &mut con,
+                    n,
+                    k,
+                    m,
+                    b,
+                    self.metrica,
+                    &[lattice::Etapa::Dic(d1), lattice::Etapa::Dic(d2)],
+                );
+            } else {
+                lattice::e8_con_hessiana(&mut con, n, k, m, b, self.metrica, self.residuo);
+            }
+            self.tiempos[2] += t2.elapsed().as_secs_f64();
+            let t3 = Instant::now();
+            let recortes = lattice::RECORTES.load(std::sync::atomic::Ordering::Relaxed);
+            let energia = lattice::energia_en_salida(&girada, k, m);
+            let ec = lattice::error_contra(&girada, &con, k, m, energia);
+            // E8 sin la Hessiana, para comparar, solo si se pide: era la
+            // mitad del diagnóstico, que era casi tanto como cuantizar.
+            let es = if diagnostico() {
+                let mut sin = girada.clone();
+                sin.par_chunks_mut(b).for_each(lattice::bloque_e8);
+                lattice::error_contra(&girada, &sin, k, m, energia)
+            } else {
+                f64::NAN
+            };
+            self.tiempos[3] += t3.elapsed().as_secs_f64();
             self.sumas.0 += es;
             self.sumas.1 += ec;
             self.sumas.2 += 1;
-            println!(
-                "  {:<26} error de la salida: {:.5} sin la Hessiana, {:.5} con ({:.0}%)",
-                info.nombre,
-                es,
-                ec,
-                (ec / es - 1.0) * 100.0
-            );
+            if es.is_nan() {
+                println!("  {:<26} error de la salida: {ec:.5}", info.nombre);
+            } else {
+                println!(
+                    "  {:<26} error de la salida: {es:.5} sin la Hessiana, {ec:.5} con ({:.0}%)",
+                    info.nombre,
+                    (ec / es - 1.0) * 100.0
+                );
+            }
+            if recortes > self.recortes {
+                println!("    {} compensaciones recortadas", recortes - self.recortes);
+                self.recortes = recortes;
+            }
             lattice::desgirar(&mut con, b, &s);
             self.listos.insert(info.nombre.clone(), a_f16(&con));
         }
@@ -365,14 +462,22 @@ impl Calibrador {
                 self.modelo.sustituir(nombre, bytes.clone())?;
             }
         }
+        let t4 = Instant::now();
         for x in &mut self.estados {
             let mut cache = Cache::nuevo(&self.modelo.cfg);
             self.modelo.pasar_capa(i, x, &mut cache, None)?;
         }
+        self.tiempos[4] += t4.elapsed().as_secs_f64();
         self.modelo.quitar_sustitutos();
         self.capa = Some(i);
         Ok(())
     }
+}
+
+/// Con `COSXAMIX_DIAGNOSTICO=1`, cada matriz también se cuantiza con E8 sin
+/// la Hessiana, para comparar el error de la salida.
+fn diagnostico() -> bool {
+    std::env::var("COSXAMIX_DIAGNOSTICO").is_ok_and(|v| v == "1")
 }
 
 fn a_f16(v: &[f32]) -> Vec<u8> {
@@ -386,8 +491,9 @@ fn a_f16(v: &[f32]) -> Vec<u8> {
 /// `simular`: el modelo con cada matriz de las capas por el esquema y de
 /// vuelta, en F16.
 fn simular(origen: &Path, destino: &Path, esquema: &str) -> Result<(), String> {
-    const ESQUEMAS: [&str; 10] = [
-        "e8", "e8h", "e8hs", "e8hm", "e8hsm", "e8r3hsm", "e8r4hsm", "q2k", "q3k", "q4k",
+    const ESQUEMAS: [&str; 12] = [
+        "e8", "e8h", "e8hs", "e8hm", "e8hsm", "e8r3hsm", "e8r4hsm", "v12hs", "v12hsm", "q2k",
+        "q3k", "q4k",
     ];
     if !ESQUEMAS.contains(&esquema) {
         return Err(format!("esquema {esquema}: {}", ESQUEMAS.join(", ")));
@@ -401,7 +507,8 @@ fn simular(origen: &Path, destino: &Path, esquema: &str) -> Result<(), String> {
     };
     let secuencial = esquema.contains("hs");
     let metrica = esquema.ends_with('m');
-    let hessiana = esquema.starts_with("e8h") || residuo.is_some();
+    let doce = esquema.starts_with("v12");
+    let hessiana = esquema.starts_with("e8h") || residuo.is_some() || doce;
     let g = Gguf::abrir(origen)?;
     let mapa = Pesos::abrir(&g, origen)?;
 
@@ -424,6 +531,7 @@ fn simular(origen: &Path, destino: &Path, esquema: &str) -> Result<(), String> {
             secuencial,
             metrica,
             residuo,
+            doce,
         )?)
     } else {
         None
@@ -491,17 +599,72 @@ fn simular(origen: &Path, destino: &Path, esquema: &str) -> Result<(), String> {
         w.write_all(&a_f16(&vuelta)).map_err(|x| x.to_string())
     })?;
     if let Some((sin, con, cuantas)) = calibrador.as_ref().map(|c| c.sumas) {
+        if sin.is_nan() {
+            println!(
+                "  media del error de la salida: {:.5}",
+                con / cuantas as f64
+            );
+        } else {
+            println!(
+                "  media del error de la salida: {:.5} sin la Hessiana, {:.5} con",
+                sin / cuantas as f64,
+                con / cuantas as f64
+            );
+        }
         println!(
-            "  media del error de la salida: {:.5} sin la Hessiana, {:.5} con",
-            sin / cuantas as f64,
-            con / cuantas as f64
+            "  compensaciones recortadas por el tope: {}",
+            lattice::RECORTES.load(std::sync::atomic::Ordering::Relaxed)
         );
+    }
+    if let Some(c) = calibrador.as_ref() {
+        print!("  segundos por fase:");
+        for (f, t) in FASES.iter().zip(c.tiempos) {
+            print!(" {f} {t:.0};");
+        }
+        println!();
     }
     println!(
         "  {hechos} matrices por {esquema} en {:.0} s, en {}",
         inicio.elapsed().as_secs_f64(),
         destino.display()
     );
+    Ok(())
+}
+
+/// `mezclar`: `base` con las matrices que contienen alguno de `trozos`
+/// sacadas de `otro`.
+fn mezclar(base: &Path, otro: &Path, destino: &Path, trozos: &[String]) -> Result<(), String> {
+    let gb = Gguf::abrir(base)?;
+    let mb = Pesos::abrir(&gb, base)?;
+    let go = Gguf::abrir(otro)?;
+    let mo = Pesos::abrir(&go, otro)?;
+    let mut e = Escritor::nuevo();
+    let mut claves: Vec<&String> = gb.metadatos.keys().collect();
+    claves.sort();
+    for clave in claves {
+        if clave != "general.alignment" {
+            e.meta(clave.clone(), gb.metadatos[clave].clone());
+        }
+    }
+    for t in &gb.tensores {
+        e.tensor(Declaracion::nueva(t.nombre.clone(), &t.dims, t.tipo));
+    }
+    let mut cambiadas = 0;
+    e.escribir(destino, |d, w| {
+        let info = gb.tensor(&d.nombre).ok_or("se perdió un tensor")?;
+        let datos = if trozos.iter().any(|t| d.nombre.contains(t.as_str())) {
+            let io = go.tensor(&d.nombre).ok_or("el otro no tiene ese tensor")?;
+            if io.tipo != info.tipo || io.dims != info.dims {
+                return Err(format!("{}: forma o tipo distintos", d.nombre));
+            }
+            cambiadas += 1;
+            mo.de(io)?
+        } else {
+            mb.de(info)?
+        };
+        w.write_all(datos).map_err(|x| x.to_string())
+    })?;
+    println!("  {cambiadas} matrices de {}", otro.display());
     Ok(())
 }
 
@@ -643,6 +806,14 @@ fn main() -> Result<(), String> {
             return simular(Path::new(&a[1]), Path::new(&a[2]), &a[3]);
         }
         Some("kl") if a.len() >= 3 => return kl(Path::new(&a[1]), &a[2..]),
+        Some("mezclar") if a.len() >= 5 => {
+            return mezclar(
+                Path::new(&a[1]),
+                Path::new(&a[2]),
+                Path::new(&a[3]),
+                &a[4..],
+            );
+        }
         Some("conversar") if a.len() == 3 => {
             return conversar(Path::new(&a[1]), Path::new(&a[2]));
         }

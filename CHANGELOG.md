@@ -9,6 +9,71 @@ acá va qué cambió, no por qué.
 
 ---
 
+## [0.14.0] - 2026-12-01
+
+### Cambiado
+
+- **La Hessiana de la cuantización, más amortiguada** (DECISIONES §62):
+  `lattice::AMORTIGUADO` pasa de 0,01 (el de GPTQ) a 0,1. Con 8 trozos de
+  calibración, 0,01 sobreajustaba: en el 0,5B, E8 residual baja de KL
+  0,2305 a 0,1898 (−18%), y los diccionarios de 12 bits sin la métrica, que
+  una sola fila de `blk.11.ffn_up` rompía, de 0,995 a 0,212.
+- La calibración de `measure_lattice` sale de copias fijas en
+  `modelos/corpus/` del README y de `src/forward.rs`: con cada edición
+  cambiaba y el mismo esquema daba otra KL (0,2098 contra 0,2305).
+
+- **Cuantizar con la Hessiana usa menos de la mitad de la CPU** (DECISIONES
+  §63): E8 residual en el 0,5B, de 3.310 a 1.538 s de CPU con la misma KL
+  (0,196 contra 0,190, dentro del ruido). La escala de cada bloque se busca
+  con cuadrados mínimos desde 2 escalas (`lattice::escala_e8_als`, 12
+  decodificaciones por grupo contra 56 de la grilla) y la de los
+  diccionarios desde 1 (`codebook::BUSQUEDA`, hasta 4 búsquedas contra 15);
+  la búsqueda de E8 en la métrica hace los 240 vecinos a la vez (mismo
+  modelo byte a byte); y `measure_lattice` solo cuantiza con E8 sin la
+  Hessiana para comparar si se pide (`COSXAMIX_DIAGNOSTICO=1`). Imprime los
+  segundos de cada fase.
+
+### Arreglado
+
+- **El caché de atención en Q8_0 con un primer prefill corto** (DECISIONES
+  §61): el equilibrio de las claves por canal se fijaba con el máximo del
+  primer prefill aunque fuera de un solo token, y entonces un canal casi
+  cero ahí se disparaba después. En el 0,5B, midiendo de a un token, la KL
+  de Q4_K contra el F16 daba 1,27 en vez de 0,11. Ahora hace falta un
+  primer prefill de al menos 16 tokens; con menos, ese caché queda sin
+  equilibrar (0,109). El bot, que empieza con el system, no lo sufría.
+
+### Agregado
+
+- `src/codebook.rs`: diccionarios de 8 dimensiones como lista de puntos,
+  con búsqueda exacta también en la métrica de la Hessiana, Lloyd para
+  aprenderlos y `par_12`, dos de 4.096 puntos (DECISIONES §60).
+  `lattice::cuantizar_con_hessiana` acepta etapas de E8 o de diccionario;
+  `measure_lattice` tiene el esquema `v12hsm` y
+  `examples/measure_codebook.rs` compara diccionarios, también entrenados
+  sobre pesos reales. En el 0,5B dan 10% menos error en los pesos que E8
+  residual en las raíces pero 13% más KL (0,214 contra 0,190, con la §62):
+  no entran al formato todavía.
+- `lattice::TOPE_COMPENSACION`: la compensación de un peso no se aleja más
+  de 10 RMS de su fila, como red de seguridad; `COSXAMIX_TOPE` y
+  `COSXAMIX_LAMBDA` cambian el tope y el amortiguado para comparar.
+- `src/kernels/codebook.rs`: la búsqueda del punto más cercano en un
+  diccionario de 8 dimensiones, por lotes, en Rust (portable e
+  intrínsecos), ensamblador (`kernels/codebook_avx2_*.s`, generado por
+  `scripts/gen_codebook_asm.py`), C, Zig, Fortran y Ada
+  (`ada/src/codebook_search.adb`), todas con los mismos índices;
+  `COSXAMIX_DICCIONARIO` elige una. Contra la de antes, de 3,3x
+  (ensamblador) a 1,7x (Ada); los diccionarios de 12 bits cuantizan el 0,5B
+  en 588 s en lugar de 1.515. `examples/measure_codebook_kernel.rs` las mide
+  y compara las formas de buscar la escala (DECISIONES §63).
+- `measure_lattice -- mezclar base otro destino trozos...`: copia un modelo
+  cambiándole las matrices cuyo nombre contiene alguno de los trozos, para
+  encontrar qué matriz rompe una cuantización (DECISIONES §62).
+- `examples/measure_e8_kernel.rs` mide el kernel de E8 en enteros con el
+  diccionario en L1, con `vpgatherdq` y con dos y tres etapas de
+  diccionarios chicos (DECISIONES §59): lo que lo frenaba era la caché, y
+  dos etapas de 4.096 puntos leen a 0,74-1,02x de Q4_K en frío.
+
 ## [0.13.0] - 2026-11-29
 
 - **E8 con la Hessiana** (`src/lattice.rs`, DECISIONES §42): cuantizar cada
@@ -1985,6 +2050,7 @@ agrega una sección a uno y se olvida del otro, CI falla.
 - Verificado en esta versión: **22 tests**, 0 avisos, clippy limpio en las tres
   combinaciones (por defecto, `candle`, `zig,candle`).
 
+[0.14.0]: https://github.com/Brashkie/Cosxamix/releases/tag/v0.14.0
 [0.13.0]: https://github.com/Brashkie/Cosxamix/releases/tag/v0.13.0
 [0.12.0]: https://github.com/Brashkie/Cosxamix/releases/tag/v0.12.0
 [0.11.0]: https://github.com/Brashkie/Cosxamix/releases/tag/v0.11.0

@@ -11,7 +11,8 @@ it.
 > with a per-conversation attention cache that reuses the common prefix,
 > *streaming* responses, several models at once with use-based eviction, and
 > LoRA fine-tuning. Since 0.13.0: a Q8_0 attention cache, generation with an
-> n-gram draft that gives the same answers, and min-p sampling.
+> n-gram draft that gives the same answers, and min-p sampling. In 0.14.0:
+> quantization with a damped Hessian (18% less KL) at less than half the CPU.
 
 ## The documents
 
@@ -297,7 +298,12 @@ conversations the model itself writes scores **11 of 15 on the battery, the
 same as in F16, at 4.125 bits per weight**, and 9 of 15 at 3.125 against 7
 for Q3_K ([§46](DECISIONES.md)). It would weigh 14% less than in Q4_K_M without
 losing answers, but it still needs a kernel that reads it without losing
-speed: today's reads at half the speed of Q4_K ([§47](DECISIONES.md)).
+speed: today's reads at half the speed of Q4_K ([§47](DECISIONES.md)). In
+0.14.0, damping the Hessian more (λ = 0.1 instead of GPTQ's 0.01) cut
+residual E8's KL on the 0.5B by 18% ([§62](DECISIONES.md)), and quantizing
+takes less than half the CPU at the same quality; the codebook search comes
+in seven copies —Rust, assembly, C, Zig, Fortran and Ada— that return the
+same indices ([§63](DECISIONES.md)).
 
 And **every new kernel is written in several languages and measured**, not
 only in Rust. In 0.13.0: Q5_0 and Q8_0 in Rust, C, assembly, Zig and Fortran
@@ -475,7 +481,9 @@ also be used commercially. `compare_models -- --qwen3` repeats it.
   first message, and 192 MB on Qwen3-4B ([DECISIONES §39](DECISIONES.md)).
 - **The attention cache is Q8_0** since 0.13.0, with the keys balanced per
   channel: 47% less than f16 at the same speed, with a KL of 0.0015 on the 3B
-  ([DECISIONES §53](DECISIONES.md)). Attention is split by token and head: in
+  ([DECISIONES §53](DECISIONES.md)). Since 0.14.0 the balancing needs a
+  first prefill of at least 16 tokens; fixing it from a single token broke
+  the cache ([DECISIONES §61](DECISIONES.md)). Attention is split by token and head: in
   the decode it ran on a single thread. Since 0.12.0, +9% decode on the 3B and
   +27% on Qwen3-4B.
 - **Every tensor of a GGUF is validated when it is opened**: how many values,

@@ -230,6 +230,27 @@ mitad por una dependencia falsa que puso LLVM; arreglada. Zig quedó a
 0,8-0,93 de Rust y Fortran a 0,25-0,4, después de una segunda versión de
 cada uno.
 
+**El kernel de E8: era la caché (DECISIONES §59).** Con el diccionario en
+L1 el kernel en enteros va 2,2 veces más rápido, y dos etapas de 4.096 puntos
+(32 KB, 3,125 bits por peso) leen a 0,74-1,02x de Q4_K en frío. Con
+diccionarios aprendidos con Lloyd (§60) tienen 10% menos error en los pesos
+que E8 residual en las raíces pero 13% más KL en el 0,5B (0,214 contra
+0,190): por ahora son la opción rápida y no la fiel. Lo siguiente: entrenarlos
+sobre los objetivos reales de la Hessiana y las dos etapas juntas.
+
+**Cuantizar con menos CPU (DECISIONES §63).** E8 residual en el 0,5B usa
+1.538 s de CPU en lugar de 3.310, con la misma KL: la escala de cada bloque
+con cuadrados mínimos y muchas menos búsquedas, y el diagnóstico solo si se
+pide. La búsqueda en diccionario está en Rust, ensamblador, C, Zig, Fortran
+y Ada con los mismos índices (el ensamblador, 3,3x la de antes). Lo que
+queda se reparte entre juntar las Hessianas, factorizarlas, cuantizar y
+pasar la capa.
+
+**La Hessiana, más amortiguada (DECISIONES §62).** Con λ = 0,1 en vez del
+0,01 de GPTQ, E8 residual en el 0,5B baja de KL 0,2305 a 0,1898: con 8
+trozos de calibración, 0,01 sobreajustaba. Falta volver a medir el 3B en la
+batería con λ = 0,1.
+
 **El tokenizador y el muestreo, también (DECISIONES §57 y §58).** El
 Viterbi del unigram sobre un trie en Rust, C, Zig y Ada/SPARK: 2,1 veces más
 rápido que con `HashMap`, y los cuatro lenguajes empatan; el de SPARK tiene
@@ -317,7 +338,7 @@ Lo que falta:
 | daiss-7b | 7,61 B | 28 | 3584 | 28/4 | 7,54 GB | 14,18 GB | 56,0 KB | sí |
 | daiss-14b | 14,77 B | 48 | 5120 | 40/8 | 14,62 GB | 27,51 GB | 192,0 KB | sí |
 
-(El caché por token, en f16 como lo guardaba el motor desde la 0.12.0; desde la 0.13.0 va en Q8_0, un 47% menos, DECISIONES §53.)
+(El caché por token, en f16 como lo guardaba el motor desde la 0.12.0; desde la 0.13.0 va en Q8_0, un 47% menos, DECISIONES §53; la 0.14.0 arregla el equilibrio de las claves cuando el primer prefill es de un token, §61.)
 
 El daiss-7b está escrito y comprobado: 339 tensores, 7,54 GB, y **candle lo
 lee con cero diferencias** sobre los 544.538.624 valores de `output.weight`,

@@ -44,6 +44,7 @@
 
 use rayon::prelude::*;
 
+use crate::codebook::Diccionario;
 use crate::kernels::sgemm::{sgemm, Mat};
 use crate::quant::{f16_a_f32, f32_a_f16};
 
@@ -220,6 +221,49 @@ pub fn escala_e8_en(x: &[f32], bola: f32) -> f32 {
     mejor_s
 }
 
+/// La escala de un bloque por cuadrados mínimos alternados, como
+/// [`crate::codebook::Diccionario::escala_con`]: desde `RMS · f` para cada
+/// `f` de `factores`, `pasos` decodificaciones del bloque con la escala ya en
+/// f16; cada una da el error de esa escala y la siguiente, `Σ x·q / Σ q·q`.
+/// Gana la de menor error de todas las probadas (DECISIONES §63).
+pub fn escala_e8_als(x: &[f32], bola: f32, factores: &[f32], pasos: usize) -> f32 {
+    let rms = (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+    if rms == 0.0 {
+        return 0.0;
+    }
+    let (grupos, _) = x.as_chunks::<8>();
+    let mut mejor = (f64::INFINITY, 0f32);
+    for f in factores {
+        let mut s = f16_a_f32(f32_a_f16(rms * f));
+        for _ in 0..pasos {
+            if s.is_nan() || s <= 0.0 {
+                break;
+            }
+            let (mut e, mut xq, mut qq) = (0f64, 0f64, 0f64);
+            for g in grupos {
+                let q = codigo_e8_en(&g.map(|v| v / s), bola);
+                for l in 0..8 {
+                    e += ((g[l] - q[l] * s) as f64).powi(2);
+                    xq += (g[l] * q[l]) as f64;
+                    qq += (q[l] * q[l]) as f64;
+                }
+            }
+            if e < mejor.0 {
+                mejor = (e, s);
+            }
+            if qq == 0.0 {
+                break;
+            }
+            let siguiente = f16_a_f32(f32_a_f16((xq / qq) as f32));
+            if siguiente == s {
+                break;
+            }
+            s = siguiente;
+        }
+    }
+    mejor.1
+}
+
 /// Un bloque por E8, sin mirar la Hessiana, en su sitio.
 pub fn bloque_e8(x: &mut [f32]) {
     let s = escala_e8(x);
@@ -326,7 +370,7 @@ impl Hessiana {
         self.tokens += t;
     }
 
-    /// `M` con `H + λ·media(diag)·I = M Mᵀ`, en f32 (fila por fila, la parte
+    /// `M` con `H + λ·media(diag)·I = M Mᵀ` (λ: [`AMORTIGUADO`]), en f32 (fila por fila, la parte
     /// de arriba en cero). El amortiguado es el de GPTQ: sin él, con menos
     /// tokens que columnas, `H` no tiene inversa.
     pub fn factor(&self, lambda: f64) -> Result<Vec<f32>, String> {
@@ -410,6 +454,80 @@ pub fn cholesky(a: &mut [f64], k: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Cómo se cuantiza una etapa de cada grupo de 8.
+#[derive(Clone, Copy)]
+pub enum Etapa<'a> {
+    /// E8 en la bola de norma² ≤ la que se da ([`BOLA`] o [`BOLA_RAICES`]).
+    E8(f32),
+    /// Un diccionario de puntos (`codebook`), con búsqueda exacta.
+    Dic(&'a Diccionario),
+}
+
+impl Etapa<'_> {
+    fn escala(&self, x: &[f32]) -> f32 {
+        match self {
+            Etapa::E8(bola) if *bola == BOLA_RAICES => {
+                escala_e8_als(x, *bola, &ESCALA_E8_RAICES, 3)
+            }
+            Etapa::E8(bola) => escala_e8_als(x, *bola, &ESCALA_E8_GRANDE, 3),
+            Etapa::Dic(d) => d.escala(x),
+        }
+    }
+
+    fn grupo(&self, t: &[f32; 8], s: f32) -> [f32; 8] {
+        match self {
+            Etapa::E8(bola) => grupo_e8_en(t, s, *bola),
+            Etapa::Dic(d) => d.grupo(t, s),
+        }
+    }
+}
+
+/// Desde qué múltiplos del RMS busca [`escala_e8_als`] la escala de una
+/// etapa de E8 al cuantizar con la Hessiana, con 3 decodificaciones desde
+/// cada uno (DECISIONES §63): 12 por grupo en E8 residual, contra las 56 de
+/// la grilla de [`escala_e8_en`], con el mismo error de los pesos (0,03121
+/// contra 0,03130 en `blk.3.attn_v` del 0,5B) y un quinto de la CPU.
+pub const ESCALA_E8_GRANDE: [f32; 2] = [0.8, 1.15];
+/// Lo mismo para la segunda etapa, en las raíces.
+pub const ESCALA_E8_RAICES: [f32; 2] = [0.6, 1.5];
+
+/// El λ de [`Hessiana::factor`] (DECISIONES §62). GPTQ usa 0,01; con los 8
+/// trozos de calibración eso sobreajusta: las columnas con poca activación
+/// piden compensaciones grandes que en otro texto empeoran. En el 0,5B, E8
+/// residual da KL 0,2305 con 0,01, 0,2037 con 0,03, **0,1898 con 0,1**,
+/// 0,2065 con 0,3 y 0,2147 con 1; y los diccionarios de 12 bits sin la
+/// métrica pasan de 0,995 a 0,212.
+pub const AMORTIGUADO: f64 = 0.1;
+
+/// Cuánto puede alejarse el objetivo compensado de un peso de su valor
+/// original, en RMS de su fila: una red de seguridad (DECISIONES §62). La
+/// compensación resuelve `c · M_BB = acc`, y con poco amortiguado, en
+/// columnas donde la calibración casi no tiene activación, `c` crece. Con
+/// λ = 0,01 una fila de `blk.11.ffn_up` del 0,5B terminó con error 19,6
+/// veces su norma (KL 0,21 → 1,23): sus compensaciones quedaban entre 3 y 10
+/// RMS, pero se iban sumando. Un tope de 3 la arreglaba, pero recortaba
+/// compensaciones legítimas de E8 (13 pesos, KL 0,2305 → 0,2595); lo que la
+/// arregló de verdad fue [`AMORTIGUADO`]. Con 10, ninguna corrida medida
+/// recorta nada. `COSXAMIX_TOPE` lo cambia, para comparar (`0` lo apaga).
+pub const TOPE_COMPENSACION: f32 = 10.0;
+
+fn tope_compensacion() -> f32 {
+    static T: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        match std::env::var("COSXAMIX_TOPE")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+        {
+            Some(t) if t <= 0.0 => f32::INFINITY,
+            Some(t) => t,
+            None => TOPE_COMPENSACION,
+        }
+    })
+}
+
+/// Cuántos pesos recortó [`TOPE_COMPENSACION`] desde que arrancó el proceso.
+pub static RECORTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Cuantiza `w` (`n × k`, ya girada) por E8 mirando la Hessiana: `m` es su
 /// factor de [`Hessiana::factor`], en el mismo espacio girado. Deja en `w` lo
 /// que reconstruiría el modelo. `b` es el bloque de escala, que también es
@@ -432,11 +550,39 @@ pub fn e8_con_hessiana(
     metrica: bool,
     residuo: Option<f32>,
 ) {
+    match residuo {
+        Some(bola) => {
+            cuantizar_con_hessiana(w, n, k, m, b, metrica, &[Etapa::E8(BOLA), Etapa::E8(bola)])
+        }
+        None => cuantizar_con_hessiana(w, n, k, m, b, metrica, &[Etapa::E8(BOLA)]),
+    }
+}
+
+/// Como [`e8_con_hessiana`], con las etapas que se pidan (una o dos): cada
+/// grupo es la suma de un punto por etapa, cada etapa con su escala por
+/// bloque, y la segunda cuantiza lo que deja la primera (DECISIONES §46 y
+/// §60).
+pub fn cuantizar_con_hessiana(
+    w: &mut [f32],
+    n: usize,
+    k: usize,
+    m: &[f32],
+    b: usize,
+    metrica: bool,
+    etapas: &[Etapa],
+) {
+    assert!(matches!(etapas.len(), 1 | 2));
+    let segunda = etapas.get(1).copied();
     assert_eq!(w.len(), n * k);
     assert_eq!(m.len(), k * k);
     assert!(k.is_multiple_of(b) && b.is_multiple_of(8));
     // acc[r, j] = Σ_{i ya hechas} e[r, i] · M[i, j]
     let mut acc = vec![0f32; n * k];
+    // El tope de cada fila, con los pesos originales (después se pisan).
+    let topes: Vec<f32> = w
+        .par_chunks(k)
+        .map(|f| tope_compensacion() * (f.iter().map(|v| v * v).sum::<f32>() / k as f32).sqrt())
+        .collect();
     let mut errores = vec![0f32; n * b];
     for s0 in (0..k).step_by(b).rev() {
         // Las métricas de los grupos del bloque: dependen de las columnas,
@@ -444,7 +590,7 @@ pub fn e8_con_hessiana(
         let metricas: Vec<Metrica> = if metrica {
             (0..b)
                 .step_by(8)
-                .map(|g| Metrica::de(m, k, s0 + g))
+                .map(|g| Metrica::de(m, k, s0 + g).con_diccionarios(etapas))
                 .collect()
         } else {
             Vec::new()
@@ -452,7 +598,17 @@ pub fn e8_con_hessiana(
         w.par_chunks_mut(k)
             .zip(acc.par_chunks_mut(k))
             .zip(errores.par_chunks_mut(b))
-            .for_each(|((fila, ac), err)| {
+            .zip(topes.par_iter())
+            .for_each(|(((fila, ac), err), tope)| {
+                let tope = *tope;
+                let recortar = |c: f32| -> f32 {
+                    if c.abs() > tope {
+                        RECORTES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        c.clamp(-tope, tope)
+                    } else {
+                        c
+                    }
+                };
                 // La escala del bloque, con los objetivos que se conocen al
                 // empezar: los de cada grupo con lo acumulado hasta acá.
                 let mut objetivo = [0f32; 512];
@@ -460,42 +616,42 @@ pub fn e8_con_hessiana(
                 for g in (0..b).step_by(8) {
                     let c = compensacion(&ac[s0 + g..s0 + g + 8], m, k, s0 + g);
                     for l in 0..8 {
-                        objetivo[g + l] = fila[s0 + g + l] + c[l];
+                        objetivo[g + l] = fila[s0 + g + l] + recortar(c[l]);
                     }
                 }
-                let s = escala_e8(objetivo);
+                let s = etapas[0].escala(objetivo);
                 // La escala de la segunda etapa, con lo que la primera deja
                 // de esos mismos objetivos.
-                let s2 = match residuo {
-                    Some(bola) if s != 0.0 => {
+                let s2 = match segunda {
+                    Some(e2) if s != 0.0 => {
                         let (grupos, _) = objetivo.as_chunks_mut::<8>();
                         for g in grupos.iter_mut() {
-                            let q = grupo_e8(g, s);
+                            let q = etapas[0].grupo(g, s);
                             for l in 0..8 {
                                 g[l] -= q[l];
                             }
                         }
-                        escala_e8_en(objetivo, bola)
+                        e2.escala(objetivo)
                     }
                     _ => 0.0,
                 };
-                let etapa = |t: &[f32; 8], s: f32, bola: f32, g: usize| -> [f32; 8] {
+                let etapa = |t: &[f32; 8], s: f32, cual: usize, g: usize| -> [f32; 8] {
                     if s == 0.0 {
                         [0.0; 8]
                     } else if metrica {
-                        metricas[g / 8].grupo_en(t, s, bola)
+                        metricas[g / 8].grupo_de(t, s, etapas[cual], cual)
                     } else {
-                        grupo_e8_en(t, s, bola)
+                        etapas[cual].grupo(t, s)
                     }
                 };
                 for g in (0..b).step_by(8).rev() {
                     let j = s0 + g;
                     let c = compensacion(&ac[j..j + 8], m, k, j);
-                    let t: [f32; 8] = std::array::from_fn(|l| fila[j + l] + c[l]);
-                    let mut q = etapa(&t, s, BOLA, g);
-                    if let Some(bola) = residuo {
+                    let t: [f32; 8] = std::array::from_fn(|l| fila[j + l] + recortar(c[l]));
+                    let mut q = etapa(&t, s, 0, g);
+                    if segunda.is_some() {
                         let t2: [f32; 8] = std::array::from_fn(|l| t[l] - q[l]);
-                        let q2 = etapa(&t2, s2, bola, g);
+                        let q2 = etapa(&t2, s2, 1, g);
                         for l in 0..8 {
                             q[l] += q2[l];
                         }
@@ -567,6 +723,12 @@ pub fn raices() -> &'static [[f32; 8]] {
     })
 }
 
+/// [`raices`] por coordenada: `[l][i]` es la coordenada `l` de la raíz `i`.
+fn raices_por_coordenada() -> &'static [[f32; 240]; 8] {
+    static R: std::sync::OnceLock<[[f32; 240]; 8]> = std::sync::OnceLock::new();
+    R.get_or_init(|| std::array::from_fn(|l| std::array::from_fn(|i| raices()[i][l])))
+}
+
 /// La métrica de un grupo de 8 columnas: lo que queda de error después de
 /// compensar es `‖d · M_BB‖² = d · G · dᵀ` con `G = M_BB · M_BBᵀ`, no `‖d‖²`.
 ///
@@ -577,6 +739,8 @@ pub fn raices() -> &'static [[f32; 8]] {
 pub struct Metrica {
     g: [[f32; 8]; 8],
     rgr: Vec<f32>,
+    /// `c·G·c / 2` de los puntos del diccionario de cada etapa que lo tenga.
+    medios: [Vec<f32>; 2],
 }
 
 impl Metrica {
@@ -596,7 +760,36 @@ impl Metrica {
                     .sum()
             })
             .collect();
-        Self { g, rgr }
+        Self {
+            g,
+            rgr,
+            medios: [Vec::new(), Vec::new()],
+        }
+    }
+
+    /// Con lo que hace falta para buscar en los diccionarios de `etapas`.
+    pub fn con_diccionarios(mut self, etapas: &[Etapa]) -> Self {
+        for (i, e) in etapas.iter().enumerate().take(2) {
+            if let Etapa::Dic(d) = e {
+                self.medios[i] = d.medios_en(&self.g);
+            }
+        }
+        self
+    }
+
+    /// `t` por la etapa `etapa` (la número `cual`) con escala `s`, en esta
+    /// métrica. En un diccionario, el de menor `(t − c)·G·(t − c)`, exacto:
+    /// el de mayor `c·(G·t) − c·G·c / 2`.
+    pub fn grupo_de(&self, t: &[f32; 8], s: f32, etapa: Etapa, cual: usize) -> [f32; 8] {
+        match etapa {
+            Etapa::E8(bola) => self.grupo_en(t, s, bola),
+            Etapa::Dic(d) => {
+                let tn = t.map(|v| v / s);
+                let y: [f32; 8] =
+                    std::array::from_fn(|p| (0..8).map(|l| self.g[p][l] * tn[l]).sum());
+                d.punto(d.mejor(&y, &self.medios[cual])).map(|v| v * s)
+            }
+        }
     }
 
     /// `t` por E8 con escala `s`, en esta métrica.
@@ -612,10 +805,22 @@ impl Metrica {
         for _ in 0..8 {
             let d: [f32; 8] = std::array::from_fn(|l| tn[l] - q[l]);
             let gd: [f32; 8] = std::array::from_fn(|p| (0..8).map(|l| self.g[p][l] * d[l]).sum());
+            // `r·gd` de las 240 raíces a la vez, con las raíces por
+            // coordenada: el mismo orden de sumas que raíz por raíz (da
+            // exactamente lo mismo), pero vectorizado (DECISIONES §63).
+            let rc = raices_por_coordenada();
+            let mut rgd = [0f32; 240];
+            for (v, r) in rgd.iter_mut().zip(&rc[0]) {
+                *v = r * gd[0];
+            }
+            for (rl, gl) in rc.iter().zip(&gd).skip(1) {
+                for (v, r) in rgd.iter_mut().zip(rl) {
+                    *v += r * gl;
+                }
+            }
             let mut mejor = (-1e-6f32, usize::MAX);
             for (i, (r, rgr)) in raices().iter().zip(&self.rgr).enumerate() {
-                let rgd: f32 = (0..8).map(|l| r[l] * gd[l]).sum();
-                let delta = rgr - 2.0 * rgd;
+                let delta = rgr - 2.0 * rgd[i];
                 if delta < mejor.0 {
                     let qr: f32 = (0..8).map(|l| q[l] * r[l]).sum();
                     if norma + 2.0 * qr + 2.0 <= bola {
@@ -655,24 +860,32 @@ fn compensacion(acc: &[f32], m: &[f32], k: usize, j: usize) -> [f32; 8] {
 /// las entradas de la Hessiana, relativo. Con `m` (el factor),
 /// `e H eᵀ = ‖e M‖²`, y `E · M` va por la sgemm.
 pub fn error_en_salida(w: &[f32], q: &[f32], k: usize, m: &[f32]) -> f64 {
-    let n = w.len() / k;
-    let e: Vec<f32> = w.par_iter().zip(q.par_iter()).map(|(x, y)| x - y).collect();
-    let por = |a: &[f32]| -> f64 {
-        let mut y = vec![0f32; n * k];
-        let am = Mat {
-            datos: a,
-            fila: k,
-            col: 1,
-        };
-        let mm = Mat {
-            datos: m,
-            fila: k,
-            col: 1,
-        };
-        sgemm((n, k, k), &am, &mm, &mut y, k);
-        y.par_iter().map(|v| (*v as f64) * (*v as f64)).sum()
+    error_contra(w, q, k, m, energia_en_salida(w, k, m))
+}
+
+/// `Σ_filas a H aᵀ = ‖A · M‖²`: la energía de la salida de `a` (`n × k`).
+pub fn energia_en_salida(a: &[f32], k: usize, m: &[f32]) -> f64 {
+    let n = a.len() / k;
+    let mut y = vec![0f32; n * k];
+    let am = Mat {
+        datos: a,
+        fila: k,
+        col: 1,
     };
-    por(&e) / por(w)
+    let mm = Mat {
+        datos: m,
+        fila: k,
+        col: 1,
+    };
+    sgemm((n, k, k), &am, &mm, &mut y, k);
+    y.par_iter().map(|v| (*v as f64) * (*v as f64)).sum()
+}
+
+/// [`error_en_salida`] con la energía de `w` ya calculada: para medir varias
+/// cuantizaciones de la misma matriz sin repetirla.
+pub fn error_contra(w: &[f32], q: &[f32], k: usize, m: &[f32], energia_w: f64) -> f64 {
+    let e: Vec<f32> = w.par_iter().zip(q.par_iter()).map(|(x, y)| x - y).collect();
+    energia_en_salida(&e, k, m) / energia_w
 }
 
 #[cfg(test)]
@@ -802,6 +1015,31 @@ mod tests {
         let (uno, tres, cuatro) = (error(None), error(Some(BOLA_RAICES)), error(Some(BOLA)));
         assert!(tres < 0.6 * uno, "3 bits {tres} contra 2 bits {uno}");
         assert!(cuatro < 0.6 * tres, "4 bits {cuatro} contra 3 bits {tres}");
+    }
+
+    /// Con diccionarios: la segunda etapa baja el error, y buscar en la
+    /// métrica de la Hessiana lo baja más que en la euclídea.
+    #[test]
+    fn los_diccionarios_van_con_la_hessiana() {
+        let (n, k, t) = (16, 128, 400);
+        let mut a = Azar::con_semilla(17);
+        let x: Vec<f32> = (0..t * k).map(|_| gauss(&mut a)).collect();
+        let w: Vec<f32> = (0..n * k).map(|_| gauss(&mut a) * 0.02).collect();
+        let mut h = Hessiana::nueva(k);
+        h.sumar(&x);
+        let m = h.factor(0.01).unwrap();
+        let muestras = crate::codebook::gaussianas(20_000, 1);
+        let d = crate::codebook::lloyd(&muestras, &crate::codebook::gaussianas(256, 2), 6);
+        let error = |metrica, etapas: &[Etapa]| {
+            let mut q = w.clone();
+            cuantizar_con_hessiana(&mut q, n, k, &m, 64, metrica, etapas);
+            error_en_salida(&w, &q, k, &m)
+        };
+        let una = error(false, &[Etapa::Dic(&d)]);
+        let dos = error(false, &[Etapa::Dic(&d), Etapa::Dic(&d)]);
+        let dos_m = error(true, &[Etapa::Dic(&d), Etapa::Dic(&d)]);
+        assert!(dos < 0.6 * una, "dos etapas {dos} contra una {una}");
+        assert!(dos_m < dos, "en la métrica {dos_m} contra {dos}");
     }
 
     #[test]

@@ -226,6 +226,87 @@ mod enteros {
         let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
         _mm_cvtss_f32(_mm_add_ss(b, _mm_shuffle_ps(b, b, 1)))
     }
+
+    /// [`fila`] con `E` etapas: los índices de cada grupo van intercalados
+    /// (`E` por grupo) y las escalas también (`E` por bloque). Para medir
+    /// diccionarios más chicos en más etapas con los mismos bits.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn fila_etapas<const E: usize>(
+        t: &[[i8; 8]],
+        idx: &[u16],
+        esc: &[f32],
+        xq: &[i8],
+        xe: &[f32],
+    ) -> f32 {
+        let unos = _mm256_set1_epi16(1);
+        let p = t.as_ptr() as *const i64;
+        let mut total = _mm256_setzero_ps();
+        for b in 0..xq.len() / 256 {
+            let mut a = [_mm256_setzero_si256(); E];
+            for c in 0..8 {
+                let j = b * 32 + c * 4;
+                let x = _mm256_loadu_si256(xq.as_ptr().add(j * 8) as *const __m256i);
+                let ax = _mm256_sign_epi8(x, x);
+                for (e, ae) in a.iter_mut().enumerate() {
+                    let i = |g: usize| *p.add(*idx.get_unchecked(E * (j + g) + e) as usize);
+                    let pe = _mm256_sign_epi8(_mm256_set_epi64x(i(3), i(2), i(1), i(0)), x);
+                    *ae = _mm256_add_epi16(*ae, _mm256_maddubs_epi16(ax, pe));
+                }
+            }
+            let x_e = *xe.get_unchecked(b);
+            for (e, ae) in a.iter().enumerate() {
+                let s = _mm256_set1_ps(*esc.get_unchecked(E * b + e) * x_e);
+                total = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(*ae, unos)), s, total);
+            }
+        }
+        let v = total;
+        let a = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+        let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+        _mm_cvtss_f32(_mm_add_ss(b, _mm_shuffle_ps(b, b, 1)))
+    }
+
+    /// Lo mismo que [`fila`], pero los cuatro puntos de cada etapa llegan con
+    /// una sola recolección (`vpgatherdq`) en vez de cuatro cargas y tres
+    /// inserciones: los 8 índices de un tramo (las dos etapas intercaladas)
+    /// se cargan juntos, se ensanchan a i32 y se separan por etapa.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn fila_recoleccion(
+        t: &[[i8; 8]],
+        idx: &[u16],
+        esc: &[f32],
+        xq: &[i8],
+        xe: &[f32],
+    ) -> f32 {
+        let unos = _mm256_set1_epi16(1);
+        let base = t.as_ptr() as *const i64;
+        let orden = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+        let mut total = _mm256_setzero_ps();
+        for b in 0..xq.len() / 256 {
+            let (mut a1, mut a2) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+            for c in 0..8 {
+                let j = b * 32 + c * 4;
+                let ocho = _mm_loadu_si128(idx.as_ptr().add(2 * j) as *const __m128i);
+                let ocho = _mm256_permutevar8x32_epi32(_mm256_cvtepu16_epi32(ocho), orden);
+                let i1 = _mm256_castsi256_si128(ocho);
+                let i2 = _mm256_extracti128_si256::<1>(ocho);
+                let x = _mm256_loadu_si256(xq.as_ptr().add(j * 8) as *const __m256i);
+                let ax = _mm256_sign_epi8(x, x);
+                let p1 = _mm256_sign_epi8(_mm256_i32gather_epi64::<8>(base, i1), x);
+                let p2 = _mm256_sign_epi8(_mm256_i32gather_epi64::<8>(base, i2), x);
+                a1 = _mm256_add_epi16(a1, _mm256_maddubs_epi16(ax, p1));
+                a2 = _mm256_add_epi16(a2, _mm256_maddubs_epi16(ax, p2));
+            }
+            let e = *xe.get_unchecked(b);
+            let s1 = _mm256_set1_ps(*esc.get_unchecked(2 * b) * e);
+            let s2 = _mm256_set1_ps(*esc.get_unchecked(2 * b + 1) * e);
+            total = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(a1, unos)), s1, total);
+            total = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(a2, unos)), s2, total);
+        }
+        let v = total;
+        let a = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+        let b = _mm_add_ps(a, _mm_movehl_ps(a, a));
+        _mm_cvtss_f32(_mm_add_ss(b, _mm_shuffle_ps(b, b, 1)))
+    }
 }
 
 /// La entrada girada en i8, con una escala por bloque de 256.
@@ -351,16 +432,23 @@ fn main() -> Result<(), String> {
         })
         .collect();
 
-    let correr_enteros = |idx: &[u16], d: &mut [f32]| {
+    let correr_enteros_con = |idx: &[u16], recoleccion: bool, d: &mut [f32]| {
         let mut xr = x.clone();
         girar(&mut xr);
         let (xq, xe) = entrada_i8(&xr);
         d.par_iter_mut().enumerate().for_each(|(r, v)| {
             let i = &idx[r * 2 * GRUPOS..(r + 1) * 2 * GRUPOS];
             let e = &esc[r * 2 * BLOQUES..(r + 1) * 2 * BLOQUES];
-            *v = unsafe { enteros::fila(&tabla, i, e, &xq, &xe) };
+            *v = unsafe {
+                if recoleccion {
+                    enteros::fila_recoleccion(&tabla, i, e, &xq, &xe)
+                } else {
+                    enteros::fila(&tabla, i, e, &xq, &xe)
+                }
+            };
         });
     };
+    let correr_enteros = |idx: &[u16], d: &mut [f32]| correr_enteros_con(idx, false, d);
     let correr = |idx: &[u16], patron: bool, d: &mut [f32]| {
         let mut xr = x.clone();
         girar(&mut xr);
@@ -408,6 +496,49 @@ fn main() -> Result<(), String> {
     let t_azar = medir(|| correr(&idx_azar, false, &mut d));
     let t_patron = medir(|| correr(&idx_azar, true, &mut d));
     let t_enteros = medir(|| correr_enteros(&idx_real, &mut d));
+    // La recolección tiene que dar exactamente lo mismo que las cuatro cargas.
+    let mut d_rec = vec![0f32; N];
+    correr_enteros_con(&idx_real, true, &mut d_rec);
+    assert_eq!(d_rec, d_i8, "la recolección no da lo mismo");
+    let t_recoleccion = medir(|| correr_enteros_con(&idx_real, true, &mut d)) / por;
+    // Los mismos índices, pero todos en los primeros 512 puntos (4 KB, en L1):
+    // si va mucho más rápido, lo que frena son los fallos de caché.
+    let idx_l1: Vec<u16> = idx_real.iter().map(|i| i % 512).collect();
+    let t_l1 = medir(|| correr_enteros(&idx_l1, &mut d)) / por;
+    // Diccionarios chicos en varias etapas, con índices sintéticos (la
+    // velocidad no depende de cuáles sean, solo de dónde caen): dos etapas
+    // de 4.096 puntos (32 KB) y tres de 12 + 12 + 8 bits, ~4 bits por peso.
+    let grupos = idx_real.len() / 2;
+    let esc3: Vec<f32> = (0..esc.len() / 2 * 3).map(|i| esc[i % esc.len()]).collect();
+    let mut idx2 = Vec::with_capacity(2 * grupos);
+    let mut idx3 = Vec::with_capacity(3 * grupos);
+    for g in 0..grupos {
+        let (a, b) = (idx_real[2 * g] % 4096, idx_real[2 * g + 1] % 4096);
+        idx2.extend([a, b]);
+        idx3.extend([a, b, idx_real[2 * g + 1] % 241]);
+    }
+    let correr_etapas = |e: usize, d: &mut [f32]| {
+        let mut xr = x.clone();
+        girar(&mut xr);
+        let (xq, xe) = entrada_i8(&xr);
+        d.par_iter_mut().enumerate().for_each(|(r, v)| {
+            let gr = GRUPOS;
+            let bl = BLOQUES;
+            *v = unsafe {
+                if e == 2 {
+                    let i = &idx2[r * 2 * gr..(r + 1) * 2 * gr];
+                    let s = &esc[r * 2 * bl..(r + 1) * 2 * bl];
+                    enteros::fila_etapas::<2>(&tabla, i, s, &xq, &xe)
+                } else {
+                    let i = &idx3[r * 3 * gr..(r + 1) * 3 * gr];
+                    let s = &esc3[r * 3 * bl..(r + 1) * 3 * bl];
+                    enteros::fila_etapas::<3>(&tabla, i, s, &xq, &xe)
+                }
+            };
+        });
+    };
+    let t_e2 = medir(|| correr_etapas(2, &mut d)) / por;
+    let t_e3 = medir(|| correr_etapas(3, &mut d)) / por;
     // En frío son ocho matrices: los tiempos, por matriz.
     let (t_q4, t_real, t_azar, t_patron, t_enteros) = (
         t_q4 / por,
@@ -439,10 +570,21 @@ fn main() -> Result<(), String> {
         error_i8
     );
     println!(
-        "  E8 contra Q4_K: {:.2}x en f32, {:.2}x con patrón y signos, {:.2}x en enteros",
+        "  E8 doble, enteros y recolección {t_recoleccion:6.3} ms  {:5.1} GB/s",
+        gb(b_e8, t_recoleccion)
+    );
+    println!("  E8 doble, enteros, índices en L1 {t_l1:6.3} ms");
+    println!("  dos etapas de 4.096 (32 KB)      {t_e2:6.3} ms");
+    println!(
+        "  tres etapas, 12 + 12 + 8 bits    {t_e3:6.3} ms  ({:.2}x de Q4_K)",
+        t_q4 / t_e3
+    );
+    println!(
+        "  E8 contra Q4_K: {:.2}x en f32, {:.2}x con patrón y signos, {:.2}x en enteros, {:.2}x con recolección",
         t_q4 / t_real,
         t_q4 / t_patron,
-        t_q4 / t_enteros
+        t_q4 / t_enteros,
+        t_q4 / t_recoleccion
     );
     Ok(())
 }

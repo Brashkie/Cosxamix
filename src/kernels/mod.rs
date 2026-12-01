@@ -79,6 +79,10 @@ pub mod q5k;
 /// Q5_0 y Q8_0 en Rust, ensamblador, C, Zig y Fortran (DECISIONES §56).
 pub mod blocks32;
 
+/// La búsqueda en un diccionario de 8 dimensiones, en Rust, ensamblador, C,
+/// Zig, Fortran y Ada (DECISIONES §63).
+pub mod codebook;
+
 /// La entropía de los logits en Rust, C, Zig y Fortran (DECISIONES §58).
 pub mod entropy;
 

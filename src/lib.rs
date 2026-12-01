@@ -49,6 +49,9 @@ pub mod forward;
 /// Pesos como puntos de la red E8, y cuantizar mirando la Hessiana.
 pub mod lattice;
 
+/// Diccionarios de 8 dimensiones como lista de puntos, armados o aprendidos.
+pub mod codebook;
+
 /// Elegir el siguiente token: temperatura y top-p, sin candle.
 pub mod sampler;
 

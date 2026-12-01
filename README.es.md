@@ -11,7 +11,8 @@ dialecto que Ollama para poder reemplazarlo sin tocar a quien lo llama.
 > común, respuestas en *streaming*, varios modelos a la vez con desalojo por
 > uso, y ajuste fino con LoRA. Desde la 0.13.0: caché de atención en Q8_0,
 > generación con un borrador de n-gramas que da las mismas respuestas, y
-> muestreo con min-p.
+> muestreo con min-p. En la 0.14.0: la cuantización con la Hessiana
+> amortiguada (18% menos KL) y con menos de la mitad de la CPU.
 
 ## Los documentos
 
@@ -292,7 +293,12 @@ conversaciones que escribe el mismo modelo saca **11 de 15 en la batería,
 lo mismo que en F16, con 4,125 bits por peso**, y 9 de 15 con 3,125 contra 7
 de Q3_K ([§46](DECISIONES.md)). Pesaría un 14% menos que en Q4_K_M sin perder
 respuestas, pero falta un kernel que lo lea sin perder velocidad: el de hoy lee
-a la mitad de velocidad que Q4_K ([§47](DECISIONES.md)).
+a la mitad de velocidad que Q4_K ([§47](DECISIONES.md)). En la 0.14.0,
+amortiguar más la Hessiana (λ = 0,1 en vez del 0,01 de GPTQ) le bajó a E8
+residual un 18% la KL en el 0,5B ([§62](DECISIONES.md)), y cuantizar usa
+menos de la mitad de la CPU con la misma calidad; la búsqueda en diccionario
+está en siete copias —Rust, ensamblador, C, Zig, Fortran y Ada— que dan los
+mismos índices ([§63](DECISIONES.md)).
 
 Y **cada kernel nuevo se escribe en varios lenguajes y se mide**, no solo en
 Rust. En la 0.13.0: Q5_0 y Q8_0 en Rust, C, ensamblador, Zig y Fortran —C iba
@@ -470,7 +476,9 @@ se puede usar con fines comerciales. `compare_models -- --qwen3` lo repite.
   en el primer mensaje del 3B, y 192 MB en Qwen3-4B ([DECISIONES §39](DECISIONES.md)).
 - **El caché de atención va en Q8_0** desde la 0.13.0, con las claves
   equilibradas por canal: un 47% menos que en f16 y la misma velocidad, con
-  una KL de 0,0015 en el 3B ([DECISIONES §53](DECISIONES.md)). La atención se
+  una KL de 0,0015 en el 3B ([DECISIONES §53](DECISIONES.md)). Desde la
+  0.14.0 el equilibrio pide un primer prefill de al menos 16 tokens: fijarlo
+  con un solo token rompía el caché ([DECISIONES §61](DECISIONES.md)). La atención se
   reparte por token y cabeza: en el decode corría en un solo hilo. Desde la
   0.12.0, +9% de decode en el 3B y +27% en Qwen3-4B.
 - **Cada tensor de un GGUF se valida al abrirlo**: cuántos valores, cuántos
