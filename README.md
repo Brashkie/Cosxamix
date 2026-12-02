@@ -25,6 +25,7 @@ it.
 | [ROADMAP.md](ROADMAP.md) | what's left, in what order, and what is settled |
 | [cosxamix-deep-theory-guide.md](cosxamix-deep-theory-guide.md) | the underlying theory; each section states whether it is implemented or planned |
 | [THIRD-PARTY.md](THIRD-PARTY.md) | the licenses of the models it uses and of the dependencies; since 0.11.0 no code is copied from another project |
+| [ECOSYSTEM.md](ECOSYSTEM.md) | the sibling projects —Bforthen, QCML, Mosculs and Fragaml— and how they connect to Cosxamix (in Spanish) |
 
 The four documents above are **written in Spanish**, and deliberately so: they
 carry every measurement with its context, and keeping two copies of a number is
@@ -35,9 +36,17 @@ translated entry point.
 
 ## The goal
 
-**Make a model with millions of parameters, or billions, take far fewer MB
-without getting dumber, and run it on less CPU.** Ultra-light in everything:
-disk, RAM, CPU and dependencies, up to the limit of the hardware.
+**Make a model with millions of parameters, or billions, take far fewer MB,
+run on less CPU and be smarter: in the long run, smarter than any company's
+models.** Ultra-light in everything: disk, RAM, CPU and dependencies, up to
+the limit of the hardware.
+
+- **More intelligence per MB.** Not losing quality when compressing isn't
+  enough: the goal is a small model that reasons better than a big one, with
+  the project's own models ([daiss](#daiss-the-projects-own-models)), its own
+  tokenizer and new formulas. It is measured with tests, not declared: today's
+  question battery, and public reasoning benchmarks against companies' models
+  at the same size, and then at any size.
 
 - **Fewer MB per parameter.** Find formulas that already exist (lattices like
   E8, codebooks, GPTQ's Hessian) and create new ones, and measure them against
@@ -54,6 +63,20 @@ disk, RAM, CPU and dependencies, up to the limit of the hardware.
 
 What is gained here then goes into **QCML**, the project's own format that aims
 to beat GGUF at everything (see [What's next](#whats-next)).
+
+### The sibling projects
+
+Cosxamix is part of a family with the same philosophy —its own formulas,
+measured, no GPU, several languages, GPL—, each in its own repository.
+Details in **[ECOSYSTEM.md](ECOSYSTEM.md)** (in Spanish).
+
+| project | what it is | status |
+|---|---|---|
+| **WinsiBot** | the WhatsApp bot that answers through Cosxamix | running |
+| **[Bforthen](https://github.com/Brashkie/Bforthen)** | discovers formulas and algorithms, and proves or discards them | running |
+| **QCML** | the model format that aims to beat GGUF | planned |
+| **Mosculs** | a model that creates 3D, 2D, animations and effects; free, no Python, exports glTF and SVG, runs on Cosxamix | planned |
+| **Fragaml** | a game engine made of formulas, with no graphics card | planned |
 
 ---
 

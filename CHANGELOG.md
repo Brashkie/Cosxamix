@@ -9,6 +9,21 @@ acá va qué cambió, no por qué.
 
 ---
 
+## [Sin publicar]
+
+### Agregado
+
+- `ECOSYSTEM.md`: los proyectos hermanos —Bforthen (con su enlace), QCML,
+  Mosculs y Fragaml— y cómo se conectan con Cosxamix; los dos READMEs los
+  listan en «La meta».
+
+- `codebook::lloyd_con_peso` (Lloyd con las muestras pesando `‖x‖^p`),
+  `codebook::par_conjunto` (las dos etapas entrenadas juntas) y
+  `codebook::par_sin_redondear`; `examples/measure_codebook_tails.rs` mide
+  el error de los pesos en el 1% de grupos más grandes. Resultado negativo:
+  los diccionarios de 12 bits no pierden en las colas y ninguna forma nueva
+  de entrenar mejora al par de hoy (DECISIONES §64). `par_12` no cambia.
+
 ## [0.14.0] - 2026-12-01
 
 ### Cambiado

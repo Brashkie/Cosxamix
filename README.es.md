@@ -25,14 +25,23 @@ dialecto que Ollama para poder reemplazarlo sin tocar a quien lo llama.
 | [ROADMAP.md](ROADMAP.md) | qué falta, en qué orden, y qué quedó cerrado |
 | [cosxamix-deep-theory-guide.md](cosxamix-deep-theory-guide.md) | la teoría de fondo; cada sección marca si está implementada o es diseño previsto |
 | [THIRD-PARTY.md](THIRD-PARTY.md) | las licencias de los modelos que usa y de las dependencias; desde la 0.11.0 no hay código copiado de otro proyecto |
+| [ECOSYSTEM.md](ECOSYSTEM.md) | los proyectos hermanos —Bforthen, QCML, Mosculs y Fragaml— y cómo se conectan con Cosxamix |
 
 ---
 
 ## La meta
 
 **Que un modelo de millones de parámetros, o de miles de millones, ocupe
-muchos menos MB sin volverse más tonto, y que corra con menos CPU.** Ultraligero
-en todo: disco, RAM, CPU y dependencias, hasta el límite del hardware.
+muchos menos MB, corra con menos CPU y sea más inteligente: a la larga, más
+que los modelos de cualquier empresa.** Ultraligero en todo: disco, RAM, CPU
+y dependencias, hasta el límite del hardware.
+
+- **Más inteligencia por MB.** No alcanza con no perder calidad al
+  comprimir: la meta es que un modelo chico razone mejor que uno grande, con
+  los modelos propios ([daiss](#daiss-los-modelos-propios)), un tokenizador
+  propio y fórmulas nuevas. Se mide con pruebas, no se declara: la batería
+  de preguntas de hoy, y benchmarks públicos de razonamiento contra los
+  modelos de las empresas a igual tamaño y después a cualquier tamaño.
 
 - **Menos MB por parámetro.** Buscar fórmulas que ya existen (redes como E8,
   diccionarios, la Hessiana de GPTQ) y crear las propias, y medirlas contra
@@ -50,6 +59,20 @@ en todo: disco, RAM, CPU y dependencias, hasta el límite del hardware.
 
 Lo que se gane acá va después a **QCML**, el formato propio que quiere superar
 a GGUF en todo (ver [Lo que sigue](#lo-que-sigue)).
+
+### Los proyectos hermanos
+
+Cosxamix es parte de una familia con la misma filosofía —fórmulas propias,
+medidas, sin GPU, en varios lenguajes, GPL—, cada uno en su repositorio.
+Detalle en **[ECOSYSTEM.md](ECOSYSTEM.md)**.
+
+| proyecto | qué es | estado |
+|---|---|---|
+| **WinsiBot** | el bot de WhatsApp que responde con Cosxamix | en marcha |
+| **[Bforthen](https://github.com/Brashkie/Bforthen)** | descubre fórmulas y algoritmos, y los demuestra o los descarta | en marcha |
+| **QCML** | el formato de modelos que quiere superar a GGUF | planeado |
+| **Mosculs** | un modelo que crea 3D, 2D, animaciones y efectos; gratis, sin Python, exporta a glTF y SVG, y corre con Cosxamix | planeado |
+| **Fragaml** | un motor de videojuegos hecho de fórmulas, sin tarjeta gráfica | planeado |
 
 ---
 

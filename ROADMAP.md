@@ -814,6 +814,11 @@ primero) **saca 11/15 como el F16 con 4,125 bits** (Q4_K, con 4,5: 10/15), y
 9/15 con 3,125 (Q3_K, con 3,44: 7/15). El kernel (§47), en enteros, lee
 a la mitad de velocidad que Q4_K: lo que cuesta es armar los puntos, no el
 diccionario. Lo siguiente: tablas por grupo, o usarlo donde el armado se reparte (prefill y decodificación especulativa).
+Los dos diccionarios de 12 bits (§59-60) sí leen a la velocidad de Q4_K, con
+algo más de KL; la §64 descartó que pierdan en las colas (dejan menos error
+que E8 también ahí) y ninguna forma nueva de entrenarlos los mejora. Antes de
+seguir ajustándolos hace falta una medida de calidad que distinga 0,02 de KL:
+más texto, varias calibraciones o la batería del 3B.
 
 ## Decidido y cerrado
 

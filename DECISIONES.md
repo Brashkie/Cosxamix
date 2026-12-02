@@ -76,6 +76,7 @@ lo que había, o por habilitar una plataforma donde no había nada.
 | 61 | El caché en Q8_0 con un primer prefill de un token | el equilibrio de las claves se fijaba con el máximo de un solo token: KL 1,27 en vez de 0,11 en el 0,5B midiendo de a un token; ahora hace falta un primer prefill de 16 |
 | 62 | La Hessiana amortiguada, y una fila rota | con λ = 0,01 (el de GPTQ) la compensación sobreajusta a la calibración: una fila de `ffn_up` rompía los diccionarios (KL 0,995); con λ = 0,1 E8 residual baja de 0,2305 a 0,1898 y los diccionarios quedan en 0,212-0,214 |
 | 63 | Cuantizar con menos CPU, y la búsqueda en diccionario en siete copias | E8 residual en el 0,5B de 3.310 a 1.538 s de CPU (−54%) y los diccionarios de 1.515 a 588 s de reloj, con la misma KL; el kernel de búsqueda va 3,3x en ensamblador, 3,1x en Zig, 3,0x en C, 2,6x en Rust, 2,1x en Fortran y 1,7x en Ada |
+| 64 | Los diccionarios de 12 bits no pierden en las colas | La hipótesis de la §60 era falsa: en el 1% de grupos más grandes los diccionarios dejan menos error que E8 residual (0,040-0,049 contra 0,058-0,071 en el 0,5B); pesar las colas, entrenar las dos etapas juntas o sobre pesos reales no mejora; la diferencia de KL está dentro de lo que la KL de 602 tokens no distingue |
 | A-D | [las cuatro investigaciones recibidas](#apéndice-las-investigaciones-recibidas-una-por-una) | qué se tomó de cada una |
 
 ---
@@ -3978,7 +3979,8 @@ con el caché en f16 como en la §46:
 Lo que sigue para cerrarle la diferencia, a probar: entrenar los
 diccionarios sobre los objetivos reales ya compensados por la Hessiana y no
 sobre gaussianas; darle a la primera etapa más puntos lejos del origen
-(colas); y entrenar las dos etapas juntas, alternando.
+(colas); y entrenar las dos etapas juntas, alternando. (La §64 lo midió: los
+diccionarios no pierden en las colas, y ninguna de las tres ayuda.)
 
 ## 61. El caché en Q8_0 y el primer prefill de un token
 
@@ -4152,6 +4154,53 @@ cadenas. Un hilo, 4.096 puntos, máquina libre:
 Las KL se mueven dentro de lo que mueven 12 pesos (±0,03, §62). Lo que queda
 pesa parecido entre juntar las Hessianas, factorizarlas, cuantizar y pasar
 la capa.
+
+## 64. Los diccionarios de 12 bits no pierden en las colas
+
+La §60 dejó una hipótesis sin medir: con la Hessiana, dos diccionarios de
+4.096 puntos dejan el mismo error medio de la salida que E8 residual en las
+raíces y aun así más KL (0,217 contra 0,196 en el 0,5B, §63), quizás porque
+cubren peor los grupos grandes. Si se cerraba esa diferencia, saldría un
+formato de 3,125 bits a la velocidad de Q4_K (§59) con la calidad de E8.
+
+`examples/measure_codebook_tails.rs` mide, sin la Hessiana y con los mismos
+24 bits por grupo, el error relativo de los pesos en todos los grupos y
+**solo en el 1% de norma más grande**. Prueba además tres formas nuevas de
+entrenar (`src/codebook.rs`): Lloyd con cada muestra pesando `‖x‖²`
+(`lloyd_con_peso`), las dos etapas entrenadas juntas con las escalas fijas
+(`par_conjunto`, 10 vueltas), y sobre un millón de grupos de pesos reales
+del 0,5B sin las capas de prueba. Todos los grupos / el 1% más grande:
+
+| esquema | gaussianas | `blk.3.attn_v` | `blk.10.ffn_down` | `blk.20.ffn_up` |
+|---|---:|---:|---:|---:|
+| E8 residual en las raíces (16 + 8) | 0,0324 / 0,0850 | 0,0312 / 0,0581 | 0,0323 / 0,0712 | 0,0316 / 0,0569 |
+| **el par de hoy** (`par_12`, gaussianas) | **0,0290 / 0,0541** | **0,0284 / 0,0404** | **0,0291 / 0,0485** | **0,0285 / 0,0422** |
+| pesado con `‖x‖²` | 0,0294 / 0,0537 | 0,0287 / 0,0413 | 0,0295 / 0,0474 | 0,0289 / 0,0424 |
+| las dos etapas juntas | 0,0291 / 0,0553 | 0,0284 / 0,0411 | 0,0292 / 0,0491 | 0,0286 / 0,0432 |
+| sobre pesos reales | 0,0291 / 0,0571 | 0,0286 / 0,0446 | 0,0292 / 0,0513 | 0,0286 / 0,0443 |
+| sobre pesos reales, juntas | 0,0291 / 0,0585 | 0,0287 / 0,0447 | 0,0292 / 0,0521 | 0,0286 / 0,0448 |
+
+(`blk.10.attn_q` y `blk.10.ffn_gate` dicen lo mismo.)
+
+- **La hipótesis era falsa.** En las colas los diccionarios dejan entre un
+  20 y un 35% **menos** error que E8 residual, no más. E8 pierde ahí porque
+  su segunda etapa son las 240 raíces: corrige poco lo que la primera deja
+  grande.
+- **Ninguna forma nueva de entrenar mejora al par de hoy**, ni en el total
+  ni en las colas. Pesar con `‖x‖²` baja un poco las colas de algunas
+  matrices y sube el total; entrenar juntas, con escalas fijas, no gana
+  porque al cuantizar cada bloque busca la suya; los pesos reales del 0,5B,
+  ya girados, se parecen tanto a gaussianas (es lo que hace el giro) que no
+  enseñan nada nuevo.
+- **Lo que queda**: la diferencia de KL (0,217 contra 0,196) es del tamaño
+  de lo que mueven 12 pesos (±0,03, §62). Con 602 tokens no se puede
+  decidir entre los dos esquemas; hace falta una medida de calidad que no
+  dependa de pocos pesos: más texto, varias calibraciones, o la batería del
+  3B.
+
+Las tres formas de entrenar quedan en `src/codebook.rs` con sus tests: no
+cambian `par_12` (`lloyd` es `lloyd_con_peso` con potencia 0, y da los mismos
+puntos).
 
 ## Cifras que hubo que corregir
 

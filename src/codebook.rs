@@ -363,74 +363,177 @@ pub fn error_medio(d: &Diccionario, muestras: &[[f32; 8]]) -> f64 {
 /// punto más cercano y mueve cada punto al promedio de las suyas. Un punto
 /// que se queda sin muestras salta a la muestra peor cuantizada de esa vuelta.
 pub fn lloyd(muestras: &[[f32; 8]], inicial: &[[f32; 8]], vueltas: usize) -> Diccionario {
+    lloyd_con_peso(muestras, inicial, vueltas, 0.0)
+}
+
+/// [`lloyd`] con cada muestra pesando `‖x‖^potencia` en el promedio de su
+/// punto (con 0, todas igual). Con potencia positiva los puntos de afuera se
+/// acercan a las muestras grandes —las colas—, que son pocas y en el
+/// promedio común casi no cuentan (DECISIONES §64).
+pub fn lloyd_con_peso(
+    muestras: &[[f32; 8]],
+    inicial: &[[f32; 8]],
+    vueltas: usize,
+    potencia: f32,
+) -> Diccionario {
     let mut d = Diccionario::de_puntos(inicial);
     let n = d.len();
+    let mut idx = Vec::new();
     for _ in 0..vueltas {
-        let (sumas, cuentas, peor) = muestras
-            .par_chunks(4096)
-            .map(|tanda| {
-                let mut sumas = vec![[0f64; 8]; n];
-                let mut cuentas = vec![0u32; n];
-                let mut peor = (0f32, [0f32; 8]);
-                for x in tanda {
-                    let i = d.indice(x);
-                    let p = d.punto(i);
-                    let e: f32 = x.iter().zip(&p).map(|(a, b)| (a - b) * (a - b)).sum();
-                    if e > peor.0 {
-                        peor = (e, *x);
-                    }
-                    for l in 0..8 {
-                        sumas[i][l] += x[l] as f64;
-                    }
-                    cuentas[i] += 1;
-                }
-                (sumas, cuentas, peor)
-            })
-            .reduce(
-                || (vec![[0f64; 8]; n], vec![0u32; n], (0f32, [0f32; 8])),
-                |mut a, b| {
-                    for (s, t) in a.0.iter_mut().zip(&b.0) {
-                        for l in 0..8 {
-                            s[l] += t[l];
-                        }
-                    }
-                    for (c, t) in a.1.iter_mut().zip(&b.1) {
-                        *c += t;
-                    }
-                    if b.2 .0 > a.2 .0 {
-                        a.2 = b.2;
-                    }
-                    a
-                },
-            );
-        let mut vacio = Some(peor.1);
-        let puntos: Vec<[f32; 8]> = (0..n)
-            .map(|i| {
-                if cuentas[i] == 0 {
-                    vacio.take().unwrap_or_else(|| d.punto(i))
-                } else {
-                    sumas[i].map(|v| (v / cuentas[i] as f64) as f32)
-                }
-            })
-            .collect();
-        d = Diccionario::de_puntos(&puntos);
+        asignar(&d, muestras, &mut idx);
+        let puntos = promedios(&d, muestras, &idx, potencia, |x, _| *x);
+        d = Diccionario::de_puntos(&puntos[..n]);
     }
     d
 }
 
-/// Lo que deja `d` de cada muestra con su escala global, llevado a varianza
-/// 1: con qué se entrena el diccionario de una segunda etapa.
-pub fn residuos(d: &Diccionario, muestras: &[[f32; 8]]) -> Vec<[f32; 8]> {
-    let s = d.factor;
-    let r: Vec<[f32; 8]> = muestras
+/// El índice del punto más cercano de cada muestra, por tandas.
+fn asignar(d: &Diccionario, muestras: &[[f32; 8]], idx: &mut Vec<u32>) {
+    idx.resize(muestras.len(), 0);
+    muestras
+        .par_chunks(4096)
+        .zip(idx.par_chunks_mut(4096))
+        .for_each(|(m, i)| d.mejores(m, &d.medio, i));
+}
+
+/// El paso de Lloyd: cada punto de `d` al promedio, pesado con
+/// `‖x‖^potencia`, de `objetivo(x, i)` sobre las muestras `x` asignadas a él
+/// (la muestra `i`). Un punto que se queda sin muestras salta a la peor
+/// cuantizada de todas.
+fn promedios(
+    d: &Diccionario,
+    muestras: &[[f32; 8]],
+    idx: &[u32],
+    potencia: f32,
+    objetivo: impl Fn(&[f32; 8], usize) -> [f32; 8] + Sync,
+) -> Vec<[f32; 8]> {
+    let n = d.len();
+    type Parcial = (Vec<[f64; 8]>, Vec<f64>, (f32, [f32; 8]));
+    let (sumas, pesos, peor): Parcial = muestras
+        .par_chunks(4096)
+        .enumerate()
+        .map(|(t, tanda)| {
+            let mut sumas = vec![[0f64; 8]; n];
+            let mut pesos = vec![0f64; n];
+            let mut peor = (0f32, [0f32; 8]);
+            for (k, x) in tanda.iter().enumerate() {
+                let m = t * 4096 + k;
+                let i = idx[m] as usize;
+                let y = objetivo(x, m);
+                let p = d.punto(i);
+                let e: f32 = y.iter().zip(&p).map(|(a, b)| (a - b) * (a - b)).sum();
+                if e > peor.0 {
+                    peor = (e, y);
+                }
+                let w = if potencia == 0.0 {
+                    1.0
+                } else {
+                    (x.iter().map(|v| (v * v) as f64).sum::<f64>()).powf(potencia as f64 / 2.0)
+                };
+                for l in 0..8 {
+                    sumas[i][l] += w * y[l] as f64;
+                }
+                pesos[i] += w;
+            }
+            (sumas, pesos, peor)
+        })
+        .reduce(
+            || (vec![[0f64; 8]; n], vec![0f64; n], (0f32, [0f32; 8])),
+            |mut a, b| {
+                for (s, t) in a.0.iter_mut().zip(&b.0) {
+                    for l in 0..8 {
+                        s[l] += t[l];
+                    }
+                }
+                for (c, t) in a.1.iter_mut().zip(&b.1) {
+                    *c += t;
+                }
+                if b.2 .0 > a.2 .0 {
+                    a.2 = b.2;
+                }
+                a
+            },
+        );
+    let mut vacio = Some(peor.1);
+    (0..n)
+        .map(|i| {
+            if pesos[i] == 0.0 {
+                vacio.take().unwrap_or_else(|| d.punto(i))
+            } else {
+                sumas[i].map(|v| (v / pesos[i]) as f32)
+            }
+        })
+        .collect()
+}
+
+/// Entrena las dos etapas juntas: `x ≈ s₁·a[i] + s₂·b[j]` con las escalas
+/// fijas (`s₁` el factor de `a`, `s₂` el de `b` por el RMS del residuo), y
+/// en cada vuelta mueve `a` al promedio de `(x − s₂·b[j]) / s₁` y después `b`
+/// al de `(x − s₁·a[i]) / s₂`, reasignando antes de cada paso como se
+/// cuantiza (primero `i`, después `j` sobre lo que deja). Lloyd por separado
+/// entrena `a` sin saber que viene una segunda etapa (DECISIONES §64).
+pub fn par_conjunto(
+    muestras: &[[f32; 8]],
+    a: &Diccionario,
+    b: &Diccionario,
+    vueltas: usize,
+    potencia: f32,
+) -> (Diccionario, Diccionario) {
+    let (mut a, mut b) = (a.clone(), b.clone());
+    let s1 = a.factor;
+    let r0 = residuos_sin_normalizar(&a, muestras, s1);
+    let s2 = b.factor * rms(&r0);
+    let (mut i, mut j) = (Vec::new(), Vec::new());
+    let segunda = |a: &Diccionario, i: &[u32]| -> Vec<[f32; 8]> {
+        muestras
+            .par_iter()
+            .zip(i)
+            .map(|(x, &k)| {
+                let p = a.punto(k as usize);
+                std::array::from_fn(|l| (x[l] - s1 * p[l]) / s2)
+            })
+            .collect()
+    };
+    for _ in 0..vueltas {
+        // La primera etapa, con la segunda fija.
+        let escalada: Vec<[f32; 8]> = muestras.par_iter().map(|x| x.map(|v| v / s1)).collect();
+        asignar(&a, &escalada, &mut i);
+        asignar(&b, &segunda(&a, &i), &mut j);
+        let pa = promedios(&a, muestras, &i, potencia, |x, m| {
+            let q = b.punto(j[m] as usize);
+            std::array::from_fn(|l| (x[l] - s2 * q[l]) / s1)
+        });
+        a = Diccionario::de_puntos(&pa);
+        // La segunda, con la primera nueva.
+        asignar(&a, &escalada, &mut i);
+        let res = segunda(&a, &i);
+        asignar(&b, &res, &mut j);
+        let pb = promedios(&b, muestras, &j, potencia, |_, m| res[m]);
+        b = Diccionario::de_puntos(&pb);
+    }
+    (a, b)
+}
+
+fn rms(r: &[[f32; 8]]) -> f32 {
+    (r.iter().flatten().map(|v| (v * v) as f64).sum::<f64>() / (8 * r.len().max(1)) as f64).sqrt()
+        as f32
+}
+
+fn residuos_sin_normalizar(d: &Diccionario, muestras: &[[f32; 8]], s: f32) -> Vec<[f32; 8]> {
+    muestras
         .par_iter()
         .map(|x| {
             let q = d.grupo(x, s);
             std::array::from_fn(|l| x[l] - q[l])
         })
-        .collect();
-    let rms = (r.iter().flatten().map(|v| (v * v) as f64).sum::<f64>() / (8 * r.len()) as f64)
-        .sqrt() as f32;
+        .collect()
+}
+
+/// Lo que deja `d` de cada muestra con su escala global, llevado a varianza
+/// 1: con qué se entrena el diccionario de una segunda etapa.
+pub fn residuos(d: &Diccionario, muestras: &[[f32; 8]]) -> Vec<[f32; 8]> {
+    let r = residuos_sin_normalizar(d, muestras, d.factor);
+    let rms = rms(&r);
     r.iter().map(|x| x.map(|v| v / rms)).collect()
 }
 
@@ -446,9 +549,21 @@ pub fn par_12() -> &'static (Diccionario, Diccionario) {
 
 /// Un par como el de [`par_12`], entrenado sobre `muestras`.
 pub fn par_desde(muestras: &[[f32; 8]]) -> (Diccionario, Diccionario) {
-    let primero = lloyd(muestras, &e8_corrida(4096, [0.25; 8]), 25);
-    let segundo = lloyd(&residuos(&primero, muestras), &primero.puntos(), 25);
-    (primero.en_i8(), segundo.en_i8())
+    let (a, b) = par_sin_redondear(muestras, 0.0);
+    (a.en_i8(), b.en_i8())
+}
+
+/// Los dos de [`par_desde`] antes de llevarlos a i8, con
+/// [`lloyd_con_peso`] de potencia `potencia`.
+pub fn par_sin_redondear(muestras: &[[f32; 8]], potencia: f32) -> (Diccionario, Diccionario) {
+    let primero = lloyd_con_peso(muestras, &e8_corrida(4096, [0.25; 8]), 25, potencia);
+    let segundo = lloyd_con_peso(
+        &residuos(&primero, muestras),
+        &primero.puntos(),
+        25,
+        potencia,
+    );
+    (primero, segundo)
 }
 
 /// Grupos de 8 pesos reales para aprender diccionarios: filas repartidas de
@@ -598,6 +713,43 @@ mod tests {
         let antes = error_medio(&Diccionario::de_puntos(inicial), &muestras);
         let despues = error_medio(&lloyd(&muestras, inicial, 8), &muestras);
         assert!(despues < 0.9 * antes, "{despues} contra {antes}");
+    }
+
+    /// El error de dos etapas con las escalas fijas de [`par_conjunto`].
+    fn error_dos(a: &Diccionario, b: &Diccionario, muestras: &[[f32; 8]], s1: f32, s2: f32) -> f64 {
+        muestras
+            .iter()
+            .map(|x| {
+                let q1 = a.grupo(x, s1);
+                let r: [f32; 8] = std::array::from_fn(|l| x[l] - q1[l]);
+                let q2 = b.grupo(&r, s2);
+                (0..8).map(|l| ((r[l] - q2[l]) as f64).powi(2)).sum::<f64>()
+            })
+            .sum()
+    }
+
+    #[test]
+    fn entrenar_juntas_baja_el_error_de_las_dos_etapas() {
+        let muestras = gaussianas(20_000, 8);
+        let a = lloyd(&muestras, &gaussianas(64, 9), 6);
+        let b = lloyd(&residuos(&a, &muestras), &gaussianas(64, 10), 6);
+        let s1 = a.factor;
+        let s2 = b.factor * rms(&residuos_sin_normalizar(&a, &muestras, s1));
+        let antes = error_dos(&a, &b, &muestras, s1, s2);
+        let (ja, jb) = par_conjunto(&muestras, &a, &b, 4, 0.0);
+        let despues = error_dos(&ja, &jb, &muestras, s1, s2);
+        assert!(despues < antes, "{despues} contra {antes}");
+    }
+
+    #[test]
+    fn pesar_con_cero_es_lloyd() {
+        let muestras = gaussianas(5_000, 11);
+        let inicial = gaussianas(64, 12);
+        let a = lloyd(&muestras, &inicial, 3).puntos();
+        let b = lloyd_con_peso(&muestras, &inicial, 3, 0.0).puntos();
+        assert_eq!(a, b);
+        let c = lloyd_con_peso(&muestras, &inicial, 3, 2.0).puntos();
+        assert_ne!(a, c);
     }
 
     #[test]
