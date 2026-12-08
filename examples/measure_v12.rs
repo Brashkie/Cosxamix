@@ -156,8 +156,7 @@ fn main() -> Result<(), String> {
                 }
             }
             let t = medir(veces, || {
-                v12::matmul_con(v12::Copia::Rust, (1, k, n), &x, &recortados, &mut y)
-                    .expect("v12")
+                v12::matmul_con(v12::Copia::Rust, (1, k, n), &x, &recortados, &mut y).expect("v12")
             });
             println!(
                 "  {:<22}{:>10.3} ms",

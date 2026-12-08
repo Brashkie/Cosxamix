@@ -4493,7 +4493,7 @@ un hilo se repitieron en dos corridas.
 | `vpgatherdq` | 15,5 | 15,6 | 19,4 |
 | escalas con F16C dentro del bucle | 4,41 | 4,38 | 4,41 |
 | + índices leídos como u16 | 4,41 | 4,31 | 4,64 |
-| + \|x\| calculado una vez por entrada | 4,53 | 4,56 | 4,42 |
+| + el valor absoluto de x calculado una vez por entrada | 4,53 | 4,56 | 4,42 |
 | + puntos con `vpbroadcastq` y `vpblendd` | 4,70 | 4,58 | 4,42 |
 | Q4_K | 1,76 | 2,84 | 1,79 |
 | Q3_K | 1,86 | 2,06 | 1,80 |

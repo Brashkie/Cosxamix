@@ -72,20 +72,31 @@ fn dos_etapas(a: &Diccionario, b: &Diccionario, x: &mut [f32]) {
 fn error(w: &[f32], b: usize, a: &Diccionario, c: &Diccionario) -> f64 {
     let mut q = w.to_vec();
     q.par_chunks_mut(b).for_each(|x| dos_etapas(a, c, x));
-    let num: f64 = w.iter().zip(&q).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+    let num: f64 = w
+        .iter()
+        .zip(&q)
+        .map(|(a, b)| ((a - b) as f64).powi(2))
+        .sum();
     num / w.iter().map(|a| (*a as f64).powi(2)).sum::<f64>()
 }
 
 fn main() -> Result<(), String> {
     let mut datos: Vec<(String, Vec<f32>, usize)> = vec![(
         "gaussianas".into(),
-        codebook::gaussianas(1 << 16, 0x6A55).into_iter().flatten().collect(),
+        codebook::gaussianas(1 << 16, 0x6A55)
+            .into_iter()
+            .flatten()
+            .collect(),
         256,
     )];
     let ruta = Path::new("modelos/qwen2.5-0.5b-instruct-fp16.gguf");
     let g = Gguf::abrir(ruta)?;
     let mapa = Pesos::abrir(&g, ruta)?;
-    for nombre in ["blk.3.attn_v.weight", "blk.10.ffn_gate.weight", "blk.10.ffn_down.weight"] {
+    for nombre in [
+        "blk.3.attn_v.weight",
+        "blk.10.ffn_gate.weight",
+        "blk.10.ffn_down.weight",
+    ] {
         let info = g.tensor(nombre).ok_or("falta una matriz")?;
         let k = info.dims[0] as usize;
         let mut w = vec![0f32; info.elementos()];
@@ -114,7 +125,10 @@ fn main() -> Result<(), String> {
     }
     println!();
     for (nombre, a, c) in &variantes {
-        print!("  {nombre:<24}{:>12}", format!("{} + {}", distintos(a), distintos(c)));
+        print!(
+            "  {nombre:<24}{:>12}",
+            format!("{} + {}", distintos(a), distintos(c))
+        );
         for (_, w, b) in &datos {
             print!("{:>24.4}", error(w, *b, a, c));
         }

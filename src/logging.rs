@@ -4,7 +4,9 @@
 //! Cosxamix registra desde un solo crate, en pocas líneas por pedido: no
 //! hacen falta spans, suscriptores ni filtros por módulo. Una línea es
 //!
-//!     2026-12-07T15:04:05.123Z  INFO modelo caliente ms=1088
+//! ```text
+//! 2026-12-07T15:04:05.123Z  INFO modelo caliente ms=1088
+//! ```
 //!
 //! y va entera a la salida estándar con una sola escritura, así que dos hilos
 //! no mezclan sus líneas. El nivel sale de `RUST_LOG` (ver

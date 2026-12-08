@@ -248,7 +248,12 @@ fn fisicos() -> Option<usize> {
     (r == 0 && v > 0).then_some(v as usize)
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "android", target_os = "macos")))]
+#[cfg(not(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos"
+)))]
 fn fisicos() -> Option<usize> {
     None
 }
