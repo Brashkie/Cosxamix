@@ -56,7 +56,7 @@ acá va qué cambió, no por qué.
 - `v12::filas_con`: el producto de V12 con varias entradas a la vez, que
   busca los puntos una vez por tramo para 4 entradas. Está en las siete
   copias, todas iguales bit a bit a la de una entrada; la de Ada sigue
-  demostrada con SPARK, ahora con 472 comprobaciones. `matmul_con` lo usa
+  demostrada con SPARK, ahora con 481 comprobaciones. `matmul_con` lo usa
   cuando hay más de una entrada. Con 64 entradas, cada matriz va 2,1-2,5
   veces más rápido, y el prefill del Qwen3-4B baja de 3.265 a 2.466 ms.
   `measure_v12` mide además el prefill y las tablas recortadas, y

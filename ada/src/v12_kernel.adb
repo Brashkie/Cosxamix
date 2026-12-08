@@ -162,6 +162,12 @@ package body V12_Kernel with SPARK_Mode is
             Total := Total + Etapa (D2, F16 (Bytes (O + 98), Bytes (O + 99)), Pasos (1), Xe (B));
          end;
       end loop;
+      --  Los mismos pasos que en Filas4: el gnatprove 14 de CI no llega solo
+      --  de la invariante a que el total entra en f32.
+      pragma Assert
+        (Total in -IEEE_Float_64 (Nb) * Max_Bloque .. IEEE_Float_64 (Nb) * Max_Bloque);
+      pragma Assert (IEEE_Float_64 (Nb) * Max_Bloque <= 5.0E22);
+      pragma Assert (Total in -5.0E22 .. 5.0E22);
       return IEEE_Float_32 (Total);
    end Fila;
 
@@ -196,8 +202,10 @@ package body V12_Kernel with SPARK_Mode is
       for G in 0 .. 31 loop
          pragma Loop_Invariant
            (for all R in 0 .. 3 =>
-              D1 (R) in -(Integer_32 (8 * G) * Max_Producto) .. Integer_32 (8 * G) * Max_Producto
-              and D2 (R) in -(Integer_32 (8 * G) * Max_Producto) .. Integer_32 (8 * G) * Max_Producto);
+              D1 (R) in -(Integer_32 (8 * G) * Max_Producto)
+                        .. Integer_32 (8 * G) * Max_Producto
+              and D2 (R) in -(Integer_32 (8 * G) * Max_Producto)
+                        .. Integer_32 (8 * G) * Max_Producto);
          declare
             V  : constant Unsigned_32 :=
               Unsigned_32 (Bytes (O + 3 * G))
