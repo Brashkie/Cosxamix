@@ -139,6 +139,36 @@ package body V12_Kernel with SPARK_Mode is
       return IEEE_Float_64 (D) * IEEE_Float_64 (C);
    end Etapa;
 
+   --  Las dos etapas de un bloque sumadas al total de una entrada, en el
+   --  mismo orden que Fila.
+   procedure Acumular
+     (Total        : in out IEEE_Float_64;
+      B            : Natural;
+      D1, D2       : Integer_32;
+      S1, S2       : IEEE_Float_32;
+      Paso1, Paso2 : IEEE_Float_32;
+      X            : IEEE_Float_32)
+   with
+     Pre  => B < Max_Bloques
+             and Total in -IEEE_Float_64 (B) * Max_Bloque .. IEEE_Float_64 (B) * Max_Bloque
+             and D1 in -Max_D .. Max_D and D2 in -Max_D .. Max_D
+             and S1 in -Max_F16 .. Max_F16 and S2 in -Max_F16 .. Max_F16
+             and Paso1 in 0.0 .. 1.0 and Paso2 in 0.0 .. 1.0 and X in 0.0 .. 1.0E6,
+     Post => Total in -IEEE_Float_64 (B + 1) * Max_Bloque .. IEEE_Float_64 (B + 1) * Max_Bloque;
+
+   procedure Acumular
+     (Total        : in out IEEE_Float_64;
+      B            : Natural;
+      D1, D2       : Integer_32;
+      S1, S2       : IEEE_Float_32;
+      Paso1, Paso2 : IEEE_Float_32;
+      X            : IEEE_Float_32)
+   is
+   begin
+      Total := Total + Etapa (D1, S1, Paso1, X);
+      Total := Total + Etapa (D2, S2, Paso2, X);
+   end Acumular;
+
    function Fila
      (T1, T2  : Tabla;
       Pasos   : Dos_Pasos;
@@ -158,12 +188,15 @@ package body V12_Kernel with SPARK_Mode is
             O      : constant Natural := 100 * B;
          begin
             Productos (T1, T2, Bytes, Xq, B, D1, D2);
-            Total := Total + Etapa (D1, F16 (Bytes (O + 96), Bytes (O + 97)), Pasos (0), Xe (B));
-            Total := Total + Etapa (D2, F16 (Bytes (O + 98), Bytes (O + 99)), Pasos (1), Xe (B));
+            Acumular
+              (Total, B, D1, D2,
+               F16 (Bytes (O + 96), Bytes (O + 97)), F16 (Bytes (O + 98), Bytes (O + 99)),
+               Pasos (0), Pasos (1), Xe (B));
          end;
       end loop;
-      --  Los mismos pasos que en Filas4: el gnatprove 14 de CI no llega solo
-      --  de la invariante a que el total entra en f32.
+      --  Como en Filas4: cada bloque se suma con Acumular, cuya
+      --  postcondicion da la cota de B + 1. Escrita a mano, el gnatprove 14
+      --  de CI no llegaba de la invariante a que el total entra en f32.
       pragma Assert
         (Total in -IEEE_Float_64 (Nb) * Max_Bloque .. IEEE_Float_64 (Nb) * Max_Bloque);
       pragma Assert (IEEE_Float_64 (Nb) * Max_Bloque <= 5.0E22);
@@ -240,36 +273,6 @@ package body V12_Kernel with SPARK_Mode is
          end;
       end loop;
    end Productos4;
-
-   --  Las dos etapas de un bloque sumadas al total de una entrada, en el
-   --  mismo orden que Fila.
-   procedure Acumular
-     (Total        : in out IEEE_Float_64;
-      B            : Natural;
-      D1, D2       : Integer_32;
-      S1, S2       : IEEE_Float_32;
-      Paso1, Paso2 : IEEE_Float_32;
-      X            : IEEE_Float_32)
-   with
-     Pre  => B < Max_Bloques
-             and Total in -IEEE_Float_64 (B) * Max_Bloque .. IEEE_Float_64 (B) * Max_Bloque
-             and D1 in -Max_D .. Max_D and D2 in -Max_D .. Max_D
-             and S1 in -Max_F16 .. Max_F16 and S2 in -Max_F16 .. Max_F16
-             and Paso1 in 0.0 .. 1.0 and Paso2 in 0.0 .. 1.0 and X in 0.0 .. 1.0E6,
-     Post => Total in -IEEE_Float_64 (B + 1) * Max_Bloque .. IEEE_Float_64 (B + 1) * Max_Bloque;
-
-   procedure Acumular
-     (Total        : in out IEEE_Float_64;
-      B            : Natural;
-      D1, D2       : Integer_32;
-      S1, S2       : IEEE_Float_32;
-      Paso1, Paso2 : IEEE_Float_32;
-      X            : IEEE_Float_32)
-   is
-   begin
-      Total := Total + Etapa (D1, S1, Paso1, X);
-      Total := Total + Etapa (D2, S2, Paso2, X);
-   end Acumular;
 
    procedure Filas4
      (T1, T2  : Tabla;

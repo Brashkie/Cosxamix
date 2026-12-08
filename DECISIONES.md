@@ -79,7 +79,7 @@ lo que había, o por habilitar una plataforma donde no había nada.
 | 64 | Los diccionarios de 12 bits no pierden en las colas | La hipótesis de la §60 era falsa: en el 1% de grupos más grandes los diccionarios dejan menos error que E8 residual (0,040-0,049 contra 0,058-0,071 en el 0,5B); pesar las colas, entrenar las dos etapas juntas o sobre pesos reales no mejora; la diferencia de KL está dentro de lo que la KL de 602 tokens no distingue |
 | 65 | Qwen3-4B en 3,125 bits: más inteligencia con los mismos MB | Con los diccionarios de 12 bits el 4B pesa lo del 3B de hoy y saca 66/75 contra 59/75; en 2.871 tokens se aparta del F16 menos que el Q3_K_M oficial (KL 0,119 contra 0,137, diferencia +0,018 ± 0,017), que pesa un 19% más; E8 residual queda abajo en la batería (63); los diccionarios son el formato para el motor |
 | 66 | Los diccionarios de 12 bits dentro del motor | tipo GGUF `V12`, 100 bytes por 256 pesos, kernel en siete copias que dan lo mismo bit a bit (la de Ada demostrada con SPARK, 341 comprobaciones); el Qwen3-4B pesa 1.664 MB, saca 69/75 (el Q3_K_M oficial 70) y en KL no se separa de él (0,126 contra 0,137, −0,011 ± 0,013); pero genera a 7,0 tok/s contra 10,2: el kernel espera a las tablas, que no caben en L1 |
-| 67 | V12 de a cuatro entradas, y las tablas no eran todo | kernel de varias entradas en las siete copias, bit a bit igual (Ada: 481 comprobaciones); el prefill por matriz va 2,1-2,5 veces más rápido y el del 4B baja de 3.265 a 2.466 ms; con las tablas en L1 el kernel gana solo un 5-23%, y los puntos de 4 bits suben un 3% el error: el formato no cambia, lo que frena es armar los puntos |
+| 67 | V12 de a cuatro entradas, y las tablas no eran todo | kernel de varias entradas en las siete copias, bit a bit igual (Ada: 477 comprobaciones); el prefill por matriz va 2,1-2,5 veces más rápido y el del 4B baja de 3.265 a 2.466 ms; con las tablas en L1 el kernel gana solo un 5-23%, y los puntos de 4 bits suben un 3% el error: el formato no cambia, lo que frena es armar los puntos |
 | 68 | Dónde se va el tiempo del kernel de V12: todavía no se sabe | de un hilo, V12 gasta 4,4-4,5 ns por tramo de 32 pesos y Q3_K 1,8-2,1; `vpgatherdq` va 3,5 veces más lento (Downfall, probablemente); con las tablas siempre en L1 o sin tablas gana como mucho un 12%; los recortes al decodificado no ganan; hace falta un perfilador con contadores |
 | 69 | Los contadores del procesador: V12 hace tres veces más instrucciones | con `wpr` (viene con Windows): V12 ejecuta 61 instrucciones por tramo a 3,1 por ciclo, y Q3_K 21 a 2,7; la frecuencia (4,0 GHz), la caché (0,16 fallos de LLC por tramo, igual que Q3_K) y los saltos (0,015 por tramo) no explican nada; para ganar hay que hacer menos instrucciones, sobre todo al decodificar los índices |
 | 70 | Menos instrucciones no alcanzó; dos filas a la vez, sí | puntos y entrada en i16 hacen menos instrucciones y tardan lo mismo; adelantar los puntos pierde; dos filas con la misma entrada solapan las cadenas y ganan un 14-17%; perfilador propio sin administrador (`--perfil`); el decode pasa a dos filas, en las siete copias |
@@ -4402,11 +4402,13 @@ acumuladores, ymm15 con los cuatro totales en f64), C, Zig, Fortran y Ada—
 con la cuenta canónica de la §66, así que dan **lo mismo bit a bit** que la
 referencia de a una entrada, también con escalas subnormales o en cero
 (`v12::varias_entradas_dan_lo_mismo_que_una_por_una`, con 1, 4, 7 y 9
-entradas). La de Ada sigue demostrada: GNATprove prueba ahora **481**
+entradas). La de Ada sigue demostrada: GNATprove prueba ahora **477**
 comprobaciones (eran 341), con `Filas4` incluida; hubo que escribir las
 precondiciones con `and then` y acotar el total a ±5·10²² antes de pasar a
-f32. En `Fila` hizo falta el mismo paso: el GNATprove 16.1 de la máquina lo
-deducía solo, pero el 14.1 de CI no, y el primer push de la 0.15.0 falló ahí.
+f32. `Fila` suma ahora cada bloque con `Acumular`, como `Filas4`: el
+GNATprove 16.1 de la máquina deducía solo que la suma escrita a mano cabe en
+f32, pero el 14.1 de CI no, y el primer push de la 0.15.0 falló ahí. Las
+operaciones y su orden son los mismos, así que el resultado no cambia.
 
 **La velocidad**, con la máquina libre (7% de CPU ajena durante la corrida,
 y el Q3_K_M da los mismos 10,2 tok/s que en la §66). Por matriz, 64
