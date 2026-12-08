@@ -51,6 +51,10 @@ pub enum TipoGgml {
     Q5K = 13,
     Q6K = 14,
     Q8K = 15,
+    /// Propio, no de GGML: dos diccionarios de 12 bits ([`crate::v12`]). El
+    /// número está lejos de los de GGML (que van por 40) para no chocar con
+    /// uno futuro; otros lectores lo rechazan, que es lo correcto.
+    V12 = 200,
 }
 
 impl TipoGgml {
@@ -71,6 +75,7 @@ impl TipoGgml {
             13 => Q5K,
             14 => Q6K,
             15 => Q8K,
+            200 => V12,
             _ => return None,
         })
     }
@@ -85,7 +90,7 @@ impl TipoGgml {
         match self {
             F32 | F16 => 1,
             Q4_0 | Q4_1 | Q5_0 | Q5_1 | Q8_0 | Q8_1 => 32,
-            Q2K | Q3K | Q4K | Q5K | Q6K | Q8K => 256,
+            Q2K | Q3K | Q4K | Q5K | Q6K | Q8K | V12 => 256,
         }
     }
 
@@ -107,6 +112,7 @@ impl TipoGgml {
             Q5K => 2 + 2 + 12 + 32 + 128,
             Q6K => 128 + 64 + 16 + 2,
             Q8K => 4 + 256 + 2 * 16,
+            V12 => crate::v12::BYTES_BLOQUE,
         }
     }
 

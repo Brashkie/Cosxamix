@@ -487,6 +487,17 @@ impl Modelo {
         let gguf = Gguf::abrir(ruta)?;
         let mapa = Pesos::abrir(&gguf, ruta)?;
 
+        // Los diccionarios de las matrices en v12 vienen en el archivo.
+        if let (Some(a), Some(b)) = (
+            gguf.tensor(crate::v12::NOMBRES[0]),
+            gguf.tensor(crate::v12::NOMBRES[1]),
+        ) {
+            crate::v12::registrar(crate::v12::Diccionarios::de_bytes_f32(
+                mapa.de(a)?,
+                mapa.de(b)?,
+            )?)?;
+        }
+
         // Las claves llevan el nombre de la arquitectura delante: `qwen2.` o
         // `qwen3.`. Un daiss se escribe como `qwen2`.
         let arq = match gguf

@@ -11,6 +11,8 @@ acá va qué cambió, no por qué.
 
 ## [Sin publicar]
 
+## [0.15.0] - 2026-12-07
+
 ### Agregado
 
 - `ECOSYSTEM.md`: los proyectos hermanos —Bforthen (con su enlace), QCML,
@@ -23,6 +25,84 @@ acá va qué cambió, no por qué.
   el error de los pesos en el 1% de grupos más grandes. Resultado negativo:
   los diccionarios de 12 bits no pierden en las colas y ninguna forma nueva
   de entrenar mejora al par de hoy (DECISIONES §64). `par_12` no cambia.
+
+- `compare_models --grande`: 60 preguntas verificables más, sumadas a las
+  15 de siempre, que no cambian; las claves que empiezan con `^` tienen que
+  ir al principio de la respuesta. `--sin-velocidad` se saltea los tok/s, y
+  `--qwen3-cuant` compara el Qwen3-4B en Q3_K_M y en los dos formatos
+  propios de 3,125 bits. Con 75 preguntas, el 4B con los diccionarios de 12
+  bits saca 66 contra 59 del 3B de hoy, con los mismos MB, y en 2.871
+  tokens se aparta del F16 menos que el Q3_K_M oficial (KL 0,119 contra
+  0,137), que pesa un 19% más (DECISIONES §65).
+
+- `measure_lattice kl --largo`: mide en los seis huecos que la calibración
+  deja en el Quijote (unos 2.850 tokens en vez de 602) y da, para cada par
+  de modelos, la diferencia de KL sobre los mismos tokens con su margen de
+  dos errores estándar, calculado por bloques de 64 tokens.
+
+- Tipo GGUF propio `V12` (200): los diccionarios de 12 bits empaquetados,
+  256 pesos en 100 bytes (índices de 24 bits por grupo de 8 y dos escalas
+  f16 por bloque), con los pesos girados por Hadamard y los dos
+  diccionarios en el mismo archivo (`cosxamix.v12.diccionario.0/1`).
+  `src/v12.rs` los lee, descuantiza y multiplica; `ops::matmul_auto` y
+  `Modelo::abrir` ya los usan. El kernel tiene siete copias que dan lo
+  mismo bit a bit —referencia, Rust, ensamblador, C, Zig, Fortran y Ada—,
+  elegibles con `COSXAMIX_V12`; la de Ada está demostrada con SPARK (341
+  comprobaciones). `measure_lattice empaquetar` escribe el archivo y
+  `examples/measure_v12.rs` mide las copias contra Q4_K y Q3_K. El
+  Qwen3-4B en V12 pesa 1.664 MB, saca 69/75 y en KL no se separa del
+  Q3_K_M oficial; genera a 7,0 tok/s contra 10,2 (DECISIONES §66).
+
+- `v12::filas_con`: el producto de V12 con varias entradas a la vez, que
+  busca los puntos una vez por tramo para 4 entradas. Está en las siete
+  copias, todas iguales bit a bit a la de una entrada; la de Ada sigue
+  demostrada con SPARK, ahora con 472 comprobaciones. `matmul_con` lo usa
+  cuando hay más de una entrada. Con 64 entradas, cada matriz va 2,1-2,5
+  veces más rápido, y el prefill del Qwen3-4B baja de 3.265 a 2.466 ms.
+  `measure_v12` mide además el prefill y las tablas recortadas, y
+  `examples/measure_v12_points.rs` mide el error con puntos de 4, 5 y 6
+  bits. Las tablas en L1 ganan solo un 5-23%, así que el formato no cambia
+  (DECISIONES §67).
+
+- `examples/measure_v12_kernel.rs`: variantes del kernel de V12 de un hilo
+  (puntos siempre en L1, sin tablas, `vpgatherdq`, escalas con F16C,
+  índices leídos como u16, |x| calculado una vez, `vpbroadcastq` con
+  `vpblendd`) contra Q4_K y Q3_K, en ns por tramo de 32 pesos. Ninguna
+  gana; el kernel del motor no cambia (DECISIONES §68). Con `--solo=`,
+  `--segundos=` y `--esperar=`, corre una sola variante y espera una señal
+  antes de empezar a contar. Variantes nuevas: puntos y entrada en i16,
+  puntos buscados 1, 2 o 4 tramos antes, y 2, 3 o 4 filas a la vez con la
+  misma entrada. La de dos filas gana un 14-17%; las otras no ganan
+  (DECISIONES §70). Con `--perfil`, un perfilador propio que no necesita
+  administrador: otro hilo lee con `GetThreadContext` en qué instrucción
+  está el que calcula y da las 40 direcciones con más muestras.
+
+- `scripts/pmc.wprp` y `scripts/measure_pmc.ps1`: graban los contadores del
+  procesador (instrucciones, ciclos, fallos de LLC y saltos mal predichos)
+  con `wpr` y `tracerpt`, que vienen con Windows, para cada variante del
+  kernel. V12 ejecuta 61 instrucciones por tramo de 32 pesos y Q3_K 21
+  (DECISIONES §69). Hay que correrlo como administrador.
+
+### Quitado
+
+- **`num_cpus`, `tracing` y `tracing-subscriber`**, como primer paso para no
+  depender de nada ajeno. `machine_load::nucleos_fisicos` cuenta los núcleos
+  con lo que da cada sistema: `GetLogicalProcessorInformationEx` en Windows,
+  `/sys/devices/system/cpu` en Linux y Android, y `hw.physicalcpu` en macOS.
+  En el i5-10400 da 6 físicos y 12 lógicos, como antes. `src/logging.rs`
+  escribe los registros con las macros `info!`, `aviso!` y `detalle!`: una
+  línea por llamada, fecha UTC calculada a mano y el nivel de `RUST_LOG`,
+  como antes. Los campos ahora van como `clave=valor` dentro del texto.
+  El binario compila ahora 63 crates en total.
+
+### Corregido
+
+- `kernels/v12_avx2_sysv.s` no traía los símbolos con guion bajo que pide
+  macOS para los dos kernels de V12; el test
+  `cada_simbolo_de_system_v_esta_tambien_para_macos` lo marcaba.
+
+- En la batería, la respuesta «pájaro» con tilde no se contaba como buena
+  en «un animal que NO sea mamífero» (DECISIONES §65).
 
 ## [0.14.0] - 2026-12-01
 
@@ -2065,6 +2145,7 @@ agrega una sección a uno y se olvida del otro, CI falla.
 - Verificado en esta versión: **22 tests**, 0 avisos, clippy limpio en las tres
   combinaciones (por defecto, `candle`, `zig,candle`).
 
+[0.15.0]: https://github.com/Brashkie/Cosxamix/releases/tag/v0.15.0
 [0.14.0]: https://github.com/Brashkie/Cosxamix/releases/tag/v0.14.0
 [0.13.0]: https://github.com/Brashkie/Cosxamix/releases/tag/v0.13.0
 [0.12.0]: https://github.com/Brashkie/Cosxamix/releases/tag/v0.12.0

@@ -77,6 +77,12 @@ lo que había, o por habilitar una plataforma donde no había nada.
 | 62 | La Hessiana amortiguada, y una fila rota | con λ = 0,01 (el de GPTQ) la compensación sobreajusta a la calibración: una fila de `ffn_up` rompía los diccionarios (KL 0,995); con λ = 0,1 E8 residual baja de 0,2305 a 0,1898 y los diccionarios quedan en 0,212-0,214 |
 | 63 | Cuantizar con menos CPU, y la búsqueda en diccionario en siete copias | E8 residual en el 0,5B de 3.310 a 1.538 s de CPU (−54%) y los diccionarios de 1.515 a 588 s de reloj, con la misma KL; el kernel de búsqueda va 3,3x en ensamblador, 3,1x en Zig, 3,0x en C, 2,6x en Rust, 2,1x en Fortran y 1,7x en Ada |
 | 64 | Los diccionarios de 12 bits no pierden en las colas | La hipótesis de la §60 era falsa: en el 1% de grupos más grandes los diccionarios dejan menos error que E8 residual (0,040-0,049 contra 0,058-0,071 en el 0,5B); pesar las colas, entrenar las dos etapas juntas o sobre pesos reales no mejora; la diferencia de KL está dentro de lo que la KL de 602 tokens no distingue |
+| 65 | Qwen3-4B en 3,125 bits: más inteligencia con los mismos MB | Con los diccionarios de 12 bits el 4B pesa lo del 3B de hoy y saca 66/75 contra 59/75; en 2.871 tokens se aparta del F16 menos que el Q3_K_M oficial (KL 0,119 contra 0,137, diferencia +0,018 ± 0,017), que pesa un 19% más; E8 residual queda abajo en la batería (63); los diccionarios son el formato para el motor |
+| 66 | Los diccionarios de 12 bits dentro del motor | tipo GGUF `V12`, 100 bytes por 256 pesos, kernel en siete copias que dan lo mismo bit a bit (la de Ada demostrada con SPARK, 341 comprobaciones); el Qwen3-4B pesa 1.664 MB, saca 69/75 (el Q3_K_M oficial 70) y en KL no se separa de él (0,126 contra 0,137, −0,011 ± 0,013); pero genera a 7,0 tok/s contra 10,2: el kernel espera a las tablas, que no caben en L1 |
+| 67 | V12 de a cuatro entradas, y las tablas no eran todo | kernel de varias entradas en las siete copias, bit a bit igual (Ada: 472 comprobaciones); el prefill por matriz va 2,1-2,5 veces más rápido y el del 4B baja de 3.265 a 2.466 ms; con las tablas en L1 el kernel gana solo un 5-23%, y los puntos de 4 bits suben un 3% el error: el formato no cambia, lo que frena es armar los puntos |
+| 68 | Dónde se va el tiempo del kernel de V12: todavía no se sabe | de un hilo, V12 gasta 4,4-4,5 ns por tramo de 32 pesos y Q3_K 1,8-2,1; `vpgatherdq` va 3,5 veces más lento (Downfall, probablemente); con las tablas siempre en L1 o sin tablas gana como mucho un 12%; los recortes al decodificado no ganan; hace falta un perfilador con contadores |
+| 69 | Los contadores del procesador: V12 hace tres veces más instrucciones | con `wpr` (viene con Windows): V12 ejecuta 61 instrucciones por tramo a 3,1 por ciclo, y Q3_K 21 a 2,7; la frecuencia (4,0 GHz), la caché (0,16 fallos de LLC por tramo, igual que Q3_K) y los saltos (0,015 por tramo) no explican nada; para ganar hay que hacer menos instrucciones, sobre todo al decodificar los índices |
+| 70 | Menos instrucciones no alcanzó; dos filas a la vez, sí | puntos y entrada en i16 hacen menos instrucciones y tardan lo mismo; adelantar los puntos pierde; dos filas con la misma entrada solapan las cadenas y ganan un 14-17%; perfilador propio sin administrador (`--perfil`); el decode pasa a dos filas, en las siete copias |
 | A-D | [las cuatro investigaciones recibidas](#apéndice-las-investigaciones-recibidas-una-por-una) | qué se tomó de cada una |
 
 ---
@@ -4202,6 +4208,426 @@ Las tres formas de entrenar quedan en `src/codebook.rs` con sus tests: no
 cambian `par_12` (`lloyd` es `lloyd_con_peso` con potencia 0, y da los mismos
 puntos).
 
+## 65. Qwen3-4B en 3,125 bits: más inteligencia con los mismos MB
+
+La pregunta: WinsiBot usa el Qwen2.5-3B en Q3_K_M (1.644 MB, 11/15 en la
+batería). El Qwen3-4B-Instruct-2507 en Q3_K_M saca 14/15 pero pesa 1.979 MB.
+En los formatos propios de 3,125 bits (§59-§64) el 4B pesaría unos 1.600 MB,
+lo mismo que el 3B de hoy. Si conserva la calidad, es más inteligencia por
+MB sin cambiar nada más.
+
+Se cuantizó el 4B (F16 de unsloth, Apache-2.0) con la Hessiana, λ = 0,1 y la
+calibración con chat (§44), en los dos formatos: dos diccionarios de 4.096
+puntos (v12hsm) y E8 residual en las raíces (e8r3hsm). Con la máquina
+ocupada por Bforthen y prioridad baja: 62 y 49 minutos de reloj. Los
+archivos que salen son copias en F16 para medir calidad, no el formato
+empaquetado, así que su velocidad no dice nada.
+
+**La batería de 15 no alcanzaba.** El F16 sacó 13/15 y su propio Q3_K_M
+14/15: con 15 preguntas, 1 o 2 aciertos de diferencia son azar.
+`compare_models --grande` suma 60 preguntas verificables (aritmética,
+formato, conocimiento, trampas, comprensión, negación) sin tocar las 15, y
+`--sin-velocidad` se saltea los tok/s. Las claves que empiezan con `^` tienen
+que ir al principio de la respuesta (SI/NO y números cortos). Con 75:
+
+| modelo | MB | aciertos /75 | las 15 de siempre |
+|---|---:|---:|---:|
+| Qwen2.5-3B Q3_K_M (el de hoy) | 1.644 | 59 | 11 |
+| Qwen3-4B F16 | 7.678 | 68 | 13 |
+| Qwen3-4B Q3_K_M oficial | 1.979 | **70** | 14 |
+| Qwen3-4B dos diccionarios de 12 bits | ~1.600 | **66** | 13 |
+| Qwen3-4B E8 residual en las raíces | ~1.600 | 63 | 12 |
+
+(La clave de «un animal que NO sea mamífero» aceptaba «pajaro» y no
+«pájaro»; los diccionarios contestaron «pájaro» y se les contaba mal, también
+en la corrida de 15. Corregido; la tabla ya lo cuenta.)
+
+Pregunta por pregunta, contando solo las que uno acierta y el otro no:
+
+- **Los diccionarios contra el F16**: fallan 3 que el F16 acierta y
+  aciertan 1 que el F16 falla. Dentro del azar: con tan pocas
+  discordancias, 3 a 1 sale tirando una moneda más de una vez de cada tres.
+- **Q3_K_M contra el F16**: acierta 3 que el F16 falla y falla 1. Una
+  cuantización no sabe más que el original: a temperatura 0, cualquier
+  cambio en los pesos da vuelta algunas respuestas en los dos sentidos, y
+  por eso 70 contra 66 tampoco separa a Q3_K_M de los diccionarios (4
+  discordancias a 0: por azar sale una de cada ocho veces, sospechoso pero
+  no concluyente).
+- **Los diccionarios contra E8 residual**: E8 falla 5 que el F16 acierta y
+  no acierta ninguna que el F16 falle. Junto con la KL, E8 queda por debajo.
+- **Las 4 que fallan todos los 4B** son las mismas: el tren de las 14:30
+  (dicen 17:30), «28 días», «si ayer fue lunes» (martes) y «una fruta que NO
+  sea roja» (manzana). Son del modelo, no de la cuantización.
+
+La KL en 602 tokens contra el F16 (más baja es mejor): Q3_K_M 0,129, E8
+residual 0,119, diccionarios **0,107**, con el siguiente token más probable
+igual al del F16 en el 81% del Quijote contra el 75% de los otros dos.
+
+Pero 602 tokens tienen ±0,03 de ruido (§62). `measure_lattice kl --largo`
+mide en los seis huecos que la calibración deja en el Quijote (2.871 tokens)
+y da cada diferencia sobre los mismos tokens, con dos errores estándar
+sacados de bloques de 64 tokens (los vecinos se parecen, y contar tokens
+sueltos subestimaría el error). 218 minutos de reloj, 50.099 s de CPU:
+
+| contra el F16 | KL media | ± 2 e.e. | hueco peor |
+|---|---:|---:|---:|
+| Q3_K_M oficial (1.979 MB) | 0,1365 | 0,0147 | 0,170 |
+| E8 residual (~1.600 MB) | 0,1227 | 0,0132 | 0,157 |
+| **dos diccionarios de 12 bits** (~1.600 MB) | **0,1189** | 0,0135 | 0,157 |
+
+| diferencia sobre los mismos tokens | | |
+|---|---:|---|
+| Q3_K_M − diccionarios | +0,0176 ± 0,0172 | **distinta**, por poco |
+| Q3_K_M − E8 residual | +0,0138 ± 0,0147 | dentro del ruido |
+| E8 residual − diccionarios | +0,0038 ± 0,0072 | dentro del ruido |
+
+- **Los diccionarios se apartan del F16 menos que Q3_K_M, con un 19% menos
+  de MB.** Es la única diferencia que la medida separa, y justo. Los
+  diccionarios ganan en 5 de los 7 textos; Q3_K_M gana en el hueco 5.
+- **Comparar sobre los mismos tokens ayudó menos de lo esperado**: el margen
+  de la diferencia (0,017) es casi el de cada media (0,014). Los formatos se
+  equivocan en tokens distintos, no en los mismos pasajes difíciles.
+- **E8 residual contra los diccionarios no se separa en KL**, y en la
+  batería E8 queda abajo (63 contra 66, y 5 fallos propios contra el F16).
+
+**La decisión**: los diccionarios de 12 bits son el formato para el motor.
+Con los mismos MB que el 3B de hoy dan 66/75 contra 59/75, se apartan del
+original menos que el Q3_K_M oficial del 4B, y de los dos formatos propios
+son el que lee a la velocidad de Q4_K (§59). Lo que falta para usarlo es
+el formato empaquetado (24 bits de índices por grupo de 8, dos escalas por
+bloque, el giro de Hadamard en la entrada) y su kernel; los 4 aciertos que
+Q3_K_M saca de más en la batería se vuelven a mirar con el formato real.
+
+## 66. Los diccionarios de 12 bits dentro del motor
+
+**El formato.** Tipo GGUF propio `V12` (200). Un bloque son 256 pesos en
+100 bytes: 32 grupos de 8 con sus dos índices de 12 bits en 3 bytes
+(`i1 | i2 << 12`, little endian) y después las dos escalas en f16. Los pesos
+se guardan girados por bloque, `Hadamard(signos · w)`, y la entrada se gira
+igual dentro del producto, que así no cambia. Los dos diccionarios (4.096
+puntos en i8 y su paso) van en el mismo archivo, como tensores F32
+`cosxamix.v12.diccionario.0/1`, y `Modelo::abrir` los registra.
+`measure_lattice empaquetar f16 base destino` cuantiza las matrices de las
+capas como en la §65 (Hessiana, en secuencia, en la métrica, λ = 0,1,
+calibración con chat) y copia lo demás de `base`, el Q3_K_M oficial.
+
+**La cuenta es la misma en todos los lenguajes.** Por bloque, los dos
+productos enteros d1 y d2 son exactos en i32 (|d| < 2²³); `c = (s · paso) ·
+xe` en f32, con ese orden; el total suma `d1 · c1` y `d2 · c2` en f64, donde
+los productos son exactos, y al final pasa a f32. Así no queda lugar para
+que un compilador junte una suma con un producto (FMA) ni cambie el orden,
+y las siete copias del kernel dan **lo mismo bit a bit**: la referencia
+escalar, Rust (AVX2), ensamblador escrito a mano (Win64 y System V), C, Zig,
+Fortran y Ada. Cada una lee por su cuenta los índices de 24 bits y las
+escalas f16, así que se verifican entre ellas el formato y no solo la
+cuenta (`v12::todas_las_copias_dan_lo_mismo`). `COSXAMIX_V12` elige la
+copia.
+
+**La de Ada está demostrada con SPARK**: GNATprove, nivel 4, prueba las
+341 comprobaciones de `ada/src/v12_kernel.adb`. Con la precondición (hasta
+65.536 bloques, pasos en [0, 1], escalas de la entrada en [0, 10⁶], que
+Rust verifica antes de llamar), ningún índice de 12 bits se sale de los
+4.096 puntos, ningún byte se lee fuera de la fila o de la entrada, ninguna
+suma entera se desborda y el total en f64 entra en f32. El f16 se decodifica
+con cuentas exactas en vez de reinterpretar bits, para que el demostrador
+pueda acotarlo.
+
+**La calidad, con el archivo real.** El Qwen3-4B empaquetado pesa **1.664
+MB** (el Q3_K_M oficial, 1.979; el 3B de hoy, 1.644), con un error medio de
+la salida de 0,0065 en las 252 matrices. 2 h 43 min de reloj, con la
+máquina compartida.
+
+| Qwen3-4B | MB | aciertos /75 | las 15 | KL en 2.871 tokens |
+|---|---:|---:|---:|---:|
+| Q3_K_M oficial | 1.979 | 70 | 14 | 0,1368 ± 0,0144 |
+| dos diccionarios, simulados en F16 (§65) | ~1.600 | 66 | 13 | 0,1189 ± 0,0135 |
+| **V12 empaquetado** | **1.664** | **69** | **14** | **0,1264 ± 0,0140** |
+
+- **Contra el Q3_K_M oficial no se separa**: −0,0105 ± 0,0128 de KL sobre
+  los mismos tokens, y 69 contra 70 en la batería, con un 16% menos de MB.
+  Los 4 aciertos de diferencia de la §65 quedaron en 1.
+- **La KL sube de 0,119 a 0,126 respecto de la simulación** porque el
+  empaquetado copia `token_embd` del Q3_K_M, en Q6_K, y en la simulación
+  estaba en F16; el Qwen3-4B la usa también como capa de salida. Las
+  matrices de las capas dan el mismo error que en la simulación.
+
+**La velocidad.** Con la máquina libre (`compare_models --qwen3-cuant`):
+
+| Qwen3-4B | decode, tok/s | prefill | lee |
+|---|---:|---:|---:|
+| Q3_K_M oficial | 10,2 | 1.172 ms | 20,2 GB/s |
+| V12 | **7,0** | 3.265 ms | 11,6 GB/s |
+
+Por matriz (`examples/measure_v12.rs`, capa 18, 12 hilos, en caliente):
+
+| | ffn_up | ffn_down | attn_q |
+|---|---:|---:|---:|
+| V12 en Rust | 0,57-0,58 ms | 0,63-0,68 | 0,26-0,32 |
+| V12 en C | 0,58-0,71 | 0,63-0,71 | 0,26-0,34 |
+| V12 en ensamblador | 0,68-0,78 | 0,69-0,70 | 0,28-0,32 |
+| V12 en Zig | 1,07 | 1,36 | 0,47 |
+| V12 en Fortran / Ada (escalares) | 3,0-3,4 | 3,0 | 1,25 |
+| Q4_K | 0,28-0,29 | 0,37-0,44 | 0,12-0,14 |
+| Q3_K | 0,28-0,33 | 0,36-0,45 | 0,14-0,15 |
+
+- **El kernel espera a las tablas.** Cada tramo de 32 pesos lee 8 puntos
+  al azar de dos tablas de 32 KB; juntas son 64 KB, el doble de la L1 de
+  datos, que además comparten los dos hilos de cada núcleo. Con un hilo por
+  núcleo va más lento (0,90 ms en vez de 0,57), señal de que el segundo
+  hilo esconde latencia, no de que falte cálculo. Armar el registro con
+  `vpbroadcastq` + `vpblendd` en vez de `vpinsrq` (sin el puerto de
+  mezclas) dio lo mismo y se volvió atrás.
+- **El prefill no reaprovecha nada**: cada columna de la entrada vuelve a
+  leer los puntos. Q4_K y Q3_K tienen kernels de varias columnas; V12
+  todavía no.
+- Fortran y Ada no se vectorizan solos con las tablas; están para verificar
+  (y la de Ada, para demostrar), no para correr.
+
+**La decisión**: el formato queda en el motor, porque da la calidad del
+Q3_K_M oficial con los MB del 3B de hoy. Pero a 7 tok/s no reemplaza al
+3B en WinsiBot. Lo siguiente es la velocidad, sin cambiar el archivo: un
+kernel de varias columnas para el prefill. Para la generación, que las
+tablas quepan en L1: puntos de 4 bits (16 KB por tabla, las dos en 32 KB)
+cambian el formato, y se miden antes con la batería y la KL.
+
+## 67. V12 de a cuatro entradas, y las tablas no eran todo
+
+**El kernel de varias entradas.** `v12::filas_con` toma las entradas
+contiguas (la `r` en `xq + r · 256 · bloques`, sus escalas en
+`xe + r · bloques`) y, por cada tramo de 32 pesos, busca los 8 puntos una
+sola vez y los usa para 4 entradas (`ENTRADAS_POR_PASADA`); las que sobran
+van de a una por `fila_con`. Está en las mismas siete copias —Rust
+(`avx2::filas::<4>`), ensamblador Win64 y System V (ymm6-13 para los ocho
+acumuladores, ymm15 con los cuatro totales en f64), C, Zig, Fortran y Ada—
+con la cuenta canónica de la §66, así que dan **lo mismo bit a bit** que la
+referencia de a una entrada, también con escalas subnormales o en cero
+(`v12::varias_entradas_dan_lo_mismo_que_una_por_una`, con 1, 4, 7 y 9
+entradas). La de Ada sigue demostrada: GNATprove prueba ahora **472**
+comprobaciones (eran 341), con `Filas4` incluida; hubo que escribir las
+precondiciones con `and then` y acotar el total a ±5·10²² antes de pasar a
+f32.
+
+**La velocidad**, con la máquina libre (7% de CPU ajena durante la corrida,
+y el Q3_K_M da los mismos 10,2 tok/s que en la §66). Por matriz, 64
+entradas, capa 18:
+
+| | ffn_up | ffn_down | attn_q |
+|---|---:|---:|---:|
+| V12 de a una (64 × la de una entrada) | 36,9 ms | 45,2 | 20,0 |
+| **V12 de a cuatro, Rust** | **17,6** | **18,4** | **9,0** |
+| V12 de a cuatro, ensamblador / C | 20,1 / 18,5 | 17,9 / 19,7 | 9,5 / 8,9 |
+| V12 de a cuatro, Zig / Ada / Fortran | 39 / 58 / 180 | 38 / 59 / 181 | 16 / 25 / 79 |
+| Q4_K | 9,7 | 11,5 | 4,4 |
+| Q3_K | 10,6 | 10,9 | 5,1 |
+
+- **El prefill por matriz va 2,1-2,5 veces más rápido**, pero sigue 1,7-1,8
+  veces por detrás de Q3_K.
+- En el modelo entero el prefill baja de 3.265 a **2.466 ms** (−24%; el
+  Q3_K_M, 1.051). Que baje mucho menos que las matrices no está explicado.
+  El decode no cambia, porque el kernel de una entrada es el mismo: dio
+  6,0 tok/s, con corridas de 4,6 a 6,4.
+- La de Ada, de a cuatro, va casi 4 veces más rápido que de a una; la de
+  Fortran casi no gana. Las dos siguen para verificar, no para correr.
+
+**¿Cuánto frenan las tablas?** Antes de cambiar el formato se probó con el
+mismo kernel y los índices recortados a los primeros 2.048 o 1.024 puntos.
+Con 2.048 puntos, las dos tablas ocupan 32 KB en total, lo mismo que
+ocuparían con puntos de 4 bits. Una entrada, en Rust:
+
+| | ffn_up | ffn_down | attn_q |
+|---|---:|---:|---:|
+| 4.096 puntos (64 KB) | 0,577 ms | 0,706 | 0,312 |
+| 2.048 puntos (32 KB) | 0,551 (−5%) | 0,614 (−13%) | 0,240 (−23%) |
+| 1.024 puntos (16 KB) | 0,542 (−6%) | 0,592 (−16%) | 0,238 (−24%) |
+| Q3_K | 0,321 | 0,319 | 0,139 |
+
+La L1 explica entre un 5% y un 23% del tiempo, no la mitad. Aun con las
+tablas en L1, V12 queda 1,7-1,9 veces por detrás de Q3_K. Lo que más pesa
+es **armar los puntos**: por cada tramo de 32 pesos, ocho lecturas sueltas
+y sus inserciones en el registro, contra un desempaquetado de bits en Q3_K.
+La §66 lo había atribuido a la caché, y lo reforzaba con que, con un solo
+hilo por núcleo, iba más lento. Pero eso indica latencia, sin decir de
+dónde viene.
+
+**Los puntos en menos bits**, por si después sirven
+(`examples/measure_v12_points.rs`): las mismas dos tablas llevadas a grillas
+de 4, 5 y 6 bits por coordenada, con el error de la criba de la §60 (sin la
+Hessiana), en gaussianas y en tres matrices giradas del 0,5B:
+
+| puntos | gaussianas | matrices reales |
+|---|---:|---:|
+| i8 (el formato de hoy) | 0,0290 | 0,0284-0,0291 |
+| 6 bits, recorte 0,75 | 0,0291 | 0,0284-0,0292 |
+| 5 bits, recorte 0,75 | 0,0292 | 0,0285-0,0293 |
+| 4 bits, recorte 0,75 | 0,0298 | 0,0290-0,0298 |
+| 4 bits, recorte 1 | 0,0303 | 0,0298-0,0304 |
+
+Ningún punto se junta con otro: quedan los 4.096 + 4.096 en todos los
+casos. Con 4 bits el error de los pesos sube un 3%.
+
+**La decisión**:
+- El kernel de varias entradas queda.
+- **El formato no cambia a puntos de 4 bits.** Ganaría como mucho un 23% en
+  una matriz y un 5% en otra, a cambio de un 3% más de error y de volver a
+  empaquetar el modelo (2 h 43 min).
+- Lo siguiente es abaratar cómo se arman los puntos. Primero hay que medir
+  con un perfilador en qué instrucciones se va el tiempo, y después probar
+  alternativas: `vpgatherqq`, o dos tramos intercalados para esconder la
+  latencia.
+
+## 68. Dónde se va el tiempo del kernel de V12: todavía no se sabe
+
+`examples/measure_v12_kernel.rs` corre variantes del producto de una fila
+sobre las mismas tres matrices de la capa 18, con un hilo, para contar
+nanosegundos por tramo de 32 pesos sin que el otro hilo del núcleo esconda
+nada. Las variantes que dan el resultado de verdad se comparan bit a bit
+con la referencia, y todas pasan. Con 12 hilos la máquina no estuvo lo
+bastante quieta y esos números variaron mucho de una corrida a otra; los de
+un hilo se repitieron en dos corridas.
+
+| ns por tramo, 1 hilo | ffn_up | ffn_down | attn_q |
+|---|---:|---:|---:|
+| V12 del motor | 4,52 | 4,53 | 4,43 |
+| los puntos de una tabla de 64 (siempre en L1) | 4,12 | 4,42 | 4,01 |
+| sin leer tablas (el punto es el índice) | 3,98 | 4,01 | 4,02 |
+| `vpgatherdq` | 15,5 | 15,6 | 19,4 |
+| escalas con F16C dentro del bucle | 4,41 | 4,38 | 4,41 |
+| + índices leídos como u16 | 4,41 | 4,31 | 4,64 |
+| + \|x\| calculado una vez por entrada | 4,53 | 4,56 | 4,42 |
+| + puntos con `vpbroadcastq` y `vpblendd` | 4,70 | 4,58 | 4,42 |
+| Q4_K | 1,76 | 2,84 | 1,79 |
+| Q3_K | 1,86 | 2,06 | 1,80 |
+
+- **`vpgatherdq` va 3,5 veces más lento.** Lo más probable es la mitigación
+  de Downfall (GDS) del microcódigo de Comet Lake, que vuelve lentas las
+  instrucciones gather, aunque no se comprobó. Queda descartado en esta
+  máquina.
+- **Las tablas pesan un 10%, como mucho.** Si los puntos siempre están en
+  L1, el kernel gana entre un 2% y un 10%, y sin leer ninguna tabla gana
+  entre un 9% y un 12%. Confirma la §67.
+- **Los recortes no ganan.** Dar menos vueltas para decodificar los
+  índices, no recalcular |x| y no usar el puerto de mezclas dan lo mismo o
+  un poco menos.
+- **Lo que no cierra.** El bucle tiene unas 48 instrucciones por tramo
+  (contadas en el ensamblador que sale de Rust): 13 lecturas, unas 20 de
+  enteros para los índices, 6 mezclas y 9 cuentas vectoriales. A 4 por
+  ciclo, eso da unos 12 ciclos; lo medido son unos 18 a 4 GHz. Q3_K hace el
+  mismo tramo en unos 7,5. Ni las tablas, ni el decodificado de los
+  índices, ni el puerto de mezclas explican la diferencia por separado.
+  Hace falta leer los contadores del procesador (VTune), en vez de seguir
+  probando a ciegas.
+
+**La decisión**: el kernel del motor no cambia. Ninguna variante ganó, y
+`measure_v12_kernel` queda para repetir la prueba.
+
+## 69. Los contadores del procesador: V12 hace tres veces más instrucciones
+
+La §68 pedía un perfilador con contadores. VTune no se instaló: Windows ya
+trae `wpr` y `tracerpt`, que leen los contadores del procesador sin nada de
+terceros. `scripts/pmc.wprp` pide cinco contadores: instrucciones
+terminadas, ciclos de núcleo, ciclos de referencia, fallos de la caché de
+último nivel (LLC) y saltos mal predichos. Cada contador deja una muestra
+cada cierta cantidad de eventos: un millón para los tres primeros y diez
+mil para los otros dos. `scripts/measure_pmc.ps1` hace lo siguiente con
+cada variante:
+
+1. Corre `measure_v12_kernel --solo=<variante>` con un hilo sobre ffn_up.
+2. Espera a que termine de preparar.
+3. Graba ocho segundos de cálculo.
+4. Pasa la grabación a CSV con `tracerpt`.
+
+Solo cuentan las muestras cuyo puntero de instrucción cae dentro del exe
+del banco. Las de todos los hilos del proceso dan lo mismo, con menos del
+1% de diferencia. Hay que correrlo como administrador.
+
+| por tramo de 32 pesos, 1 hilo | ns | GHz | ciclos | instrucciones | por ciclo | fallos de LLC | saltos mal predichos |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| V12 del motor | 4,88 | 3,98 | 19,4 | 61,0 | 3,14 | 0,155 | 0,015 |
+| puntos de una tabla de 64 | 4,53 | 4,03 | 18,3 | 59,6 | 3,26 | 0,237 | 0,014 |
+| sin leer tablas | 4,36 | 4,02 | 17,5 | 35,4 | 2,02 | 0,262 | 0,001 |
+| Q3_K | 1,95 | 4,00 | 7,8 | 21,1 | 2,70 | 0,163 | 0,001 |
+| Q4_K | 1,88 | 3,99 | 7,5 | 19,9 | 2,65 | 0,225 | 0,002 |
+
+Otros programas ocupaban entre el 28% y el 60% de la CPU (lo avisó el
+banco), así que los nanosegundos salieron un 0-8% más altos que en la §68.
+Los cocientes (instrucciones por tramo, instrucciones por ciclo y fallos
+por tramo) dependen poco de eso.
+
+- **No es la frecuencia.** Todas las variantes corren a 4,0 GHz, el turbo
+  de todos los núcleos del i5-10400.
+- **No es la memoria.** V12 falla en LLC 0,16 veces por tramo, lo mismo
+  que Q3_K. Es el flujo de los pesos, que la precarga ya trae a tiempo.
+- **No son los saltos.** Hay uno mal predicho cada 70 tramos.
+- **Son las instrucciones.** V12 ejecuta 61 por tramo y Q3_K 21. Las 48
+  de la §68 eran solo las del bucle interior: faltaban las de cada entrada
+  y cada fila. Y no se ejecutan a 4 por ciclo, como suponía la §68, sino a
+  3,1. Ese ritmo ya es alto para Comet Lake, porque las lecturas, las
+  mezclas y las cuentas vectoriales compiten por los mismos puertos. Con
+  61 instrucciones a 3,1 por ciclo salen los 19,4 ciclos medidos, así que
+  la diferencia que «no cerraba» queda explicada.
+- **Sin tablas, el decodificado sigue costando.** Sin leer ninguna tabla,
+  el tramo baja a 35 instrucciones, pero el ritmo cae a 2,0 por ciclo:
+  queda una cadena de dependencias en el decodificado de los índices. Por
+  eso quitar las tablas ganó solo un 12%.
+
+**La decisión**: el formato no cambia (§67). Para acercar V12 a Q3_K hay
+que bajar las instrucciones por tramo, y lo primero es el decodificado de
+los índices de 12 bits. Hoy son unas 20 operaciones de enteros por tramo;
+se puede probar a desempacar ocho índices a la vez en registros
+vectoriales, con `vpshufb` y desplazamientos. La meta es unas 35
+instrucciones por tramo, cerca de 11 ciclos, en vez de 19. Como todo
+kernel nuevo, se escribirá también en Zig, C, ASM, Fortran y Ada, y se
+medirá contra Rust con la máquina libre.
+
+## 70. Menos instrucciones no alcanzó; dos filas a la vez, sí
+
+La §69 proponía bajar instrucciones por tramo. Se probó en
+`measure_v12_kernel`, con variantes que dan lo mismo bit a bit que la
+referencia:
+
+| tiempo contra el motor, 1 hilo | ffn_up | ffn_down | attn_q |
+|---|---:|---:|---:|
+| puntos y entrada en i16 (`vpmaddwd`, unas 41 instrucciones en vez de 47) | 0,91-1,02 | 0,91-0,94 | 0,95-1,06 |
+| los puntos buscados 1, 2 o 4 tramos antes | 1,09-1,32 | 1,09-1,37 | 1,09-1,41 |
+| **2 filas a la vez, misma entrada** | **0,85-0,86** | **0,84-0,85** | **0,83-0,84** |
+| 3 filas a la vez | 0,83-0,91 | 0,82-0,83 | 0,82-0,84 |
+| 4 filas a la vez | 0,87-0,92 | 0,85-0,87 | 0,86-1,06 |
+| 2 y 3 filas en i16 | 0,90-1,02 | 0,90-0,94 | 0,93-1,06 |
+
+Son tres corridas. Una tuvo un 22% de la CPU ocupada por otros programas y
+dos tuvieron la CPU al 100%, por gnatprove y por Bforthen. Los nanosegundos
+de cada corrida no sirven para compararse entre sí, pero el cociente contra
+el motor, medido en la misma corrida, se repitió.
+
+- **Las instrucciones no eran el límite.** La versión en i16 ahorra
+  `vpsignb` y `vpmaddubsw`, y junta los puntos con `vinserti128` desde
+  memoria, que no usa el puerto de mezclas. Hace unas 41 instrucciones en
+  vez de 47 y tarda lo mismo. Los saltos alineados contra el «JCC erratum»
+  de Intel (`-x86-branches-within-32B-boundaries`) tampoco cambian nada.
+- **El perfil no tiene un pico.** El banco tiene ahora un perfilador propio
+  (`--perfil`): otro hilo frena al que calcula cada milisegundo y anota con
+  `GetThreadContext` en qué instrucción quedó. No hace falta ser
+  administrador. Las muestras se reparten casi parejo por las 48
+  instrucciones del bucle, con picos chicos en los `vpmaddubsw`, que son los
+  que esperan los puntos. `dumpbin /disasm`, que viene con las herramientas
+  de MSVC que Rust ya usa, traduce las direcciones.
+- **Lo que gana es solapar filas.** Cada tramo encadena el índice, la tabla,
+  el armado y las dos cuentas, unos 25-30 ciclos. Con una fila, el
+  procesador solapa pocos tramos. Con dos filas, las cadenas son
+  independientes y una avanza mientras la otra espera; además, `x` y `|x|`
+  se leen una vez. Gana un 14-17%. Con cuatro filas faltan registros y gana
+  menos. Adelantar los puntos dentro de una misma fila tendría que hacer lo
+  mismo, pero LLVM guarda la cola en la pila y pierde.
+- **La «tabla de 64» y «sin tablas» de la §68 no eran buenas referencias.**
+  «Sin tablas» arma los registros desde registros de enteros (`vmovq` y
+  `vpinsrq`), unas 14 operaciones en el puerto de mezclas, así que se traba
+  por otro lado.
+
+**La decisión**: el decode de V12 pasa a dos filas por llamada. Es un
+kernel nuevo, así que va en las siete copias. Se hará con la máquina libre,
+para medir también los tok/s del modelo entero. La entrada en i16 queda
+descartada.
+
 ## Cifras que hubo que corregir
 
 Se listan porque una cifra mal medida dirige el trabajo hacia el lado
@@ -4209,6 +4635,10 @@ equivocado, y todas estas lo hicieron un rato.
 
 | se dijo | era | por qué |
 |---|---|---|
+| el bucle de V12 tiene 48 instrucciones por tramo y debería tardar 12 ciclos | ejecuta 61, a 3,1 por ciclo: 19,4 ciclos | se contaron solo las del bucle interior en el ensamblador y se supuso un ritmo de 4 por ciclo; los contadores de `wpr` dieron las dos cifras (§69) |
+| el kernel de V12 espera a las tablas, que no caben en L1 | con las tablas en 32 o 16 KB gana entre un 5% y un 23%; sigue 1,7-1,9 veces por detrás de Q3_K | que un hilo por núcleo fuera más lento indicaba latencia, no de dónde venía; casi todo el tiempo se va en armar los puntos (§66, §67) |
+| los dos diccionarios de 12 bits leen a la velocidad de Q4_K (0,74-1,02x) | en el modelo entero, 7,0 tok/s contra 10,2 del Q3_K_M; el kernel va a la mitad de Q4_K | se comparó una matriz sola «en frío», donde Q4_K también esperaba a la RAM; en caliente ya daba 0,56 ms contra 0,27-0,35 (§59, §66) |
+| Qwen3-4B con los diccionarios de 12 bits: 12/15 | **13/15** | la clave aceptaba «pajaro» y no «pájaro» (§65) |
 | los diccionarios de 12 bits sin la métrica rompen el modelo (KL 0,995) | una sola fila rota por la compensación; con λ = 0,1 dan 0,212 | el amortiguado de GPTQ, 0,01, sobreajusta a los 8 trozos de calibración (§62) |
 | E8 residual en el 0,5B: KL 0,210 | 0,2305 con la calibración de hoy, y 0,1898 con λ = 0,1 | la calibración leía archivos del repo que cambian con cada edición (§62) |
 | KL del 0,5B de 1,23 a 1,69 en las cuantizaciones de 3 y 4 bits | 0,11 a 0,48, las de la §46 | el caché en Q8_0 fijaba el equilibrio de las claves con un solo token (§61) |

@@ -8,6 +8,13 @@ en `Cargo.lock`; todas son compatibles con la GPL-3.0 (MIT, Apache-2.0, BSD,
 Zlib, Unicode). Desde la 0.11.0 no hay codigo copiado de otro proyecto: el
 `src/model/qwen2.rs` que venia de candle salio junto con el motor de candle.
 
+La meta es no depender de nada ajeno. Desde la 0.15.0 los registros
+(`src/logging.rs`) y el conteo de nucleos fisicos (`machine_load`) son
+propios, y `tracing`, `tracing-subscriber` y `num_cpus` ya no estan. Quedan
+como dependencias directas: axum, tokio, tokio-stream, serde, serde_json,
+rayon, memmap2 y unicode-normalization. El binario, con todo lo que arrastran,
+compila 63 crates.
+
 Las features `fortran` y `ada` compilan con gfortran y con el gcc de GNAT, pero
 no enlazan sus runtimes: los objetos no llaman a libgfortran ni a la
 biblioteca de GNAT. GNATprove y Alire se usan para demostrar, no van en el

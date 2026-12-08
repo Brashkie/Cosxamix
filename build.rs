@@ -313,6 +313,7 @@ fn compilar_c() {
             "kernels/entropy.c",
             "kernels/tile_groups_avx2.c",
             "kernels/codebook.c",
+            "kernels/v12.c",
         ],
         Ok("aarch64") => &[
             "kernels/neon_dotprod.c",
@@ -444,7 +445,7 @@ fn compilar_fortran() {
     let salida = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     // La GEMM y los kernels de Q5_0 y Q8_0 (kernels/blocks32.f90).
     let mut objetos = Vec::new();
-    for fuente in ["sgemm_micro", "blocks32", "entropy", "codebook"] {
+    for fuente in ["sgemm_micro", "blocks32", "entropy", "codebook", "v12"] {
         println!("cargo:rerun-if-changed=kernels/{fuente}.f90");
         let objeto = salida.join(format!("{fuente}_f90.o"));
         let estado = comando(&gfortran)
@@ -560,13 +561,18 @@ fn compilar_ada() {
     // va con -O3 y para x86-64-v3, y solo en x86-64 (el que llama mira la CPU).
     let x86 = std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64");
     let unidades: &[&str] = if x86 {
-        &["gguf_bounds", "viterbi_trie", "codebook_search"]
+        &[
+            "gguf_bounds",
+            "viterbi_trie",
+            "codebook_search",
+            "v12_kernel",
+        ]
     } else {
         &["gguf_bounds", "viterbi_trie"]
     };
     for unidad in unidades {
         let objeto = salida.join(format!("{unidad}.o"));
-        let extra: &[&str] = if *unidad == "codebook_search" {
+        let extra: &[&str] = if matches!(*unidad, "codebook_search" | "v12_kernel") {
             &["-O3", "-march=x86-64-v3"]
         } else {
             &[]

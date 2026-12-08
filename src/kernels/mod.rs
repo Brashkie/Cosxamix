@@ -166,8 +166,8 @@ pub fn elegido() -> Backend {
                 // quien forzó un backend está midiendo, y medir el equivocado
                 // sin enterarse es peor que no medir.
                 Some(b) if disp.contains(&b) => return b,
-                Some(b) => tracing::warn!("COSXAMIX_KERNEL={forzado}: {b} no está disponible acá"),
-                None => tracing::warn!("COSXAMIX_KERNEL={forzado} no es un backend conocido"),
+                Some(b) => crate::aviso!("COSXAMIX_KERNEL={forzado}: {b} no está disponible acá"),
+                None => crate::aviso!("COSXAMIX_KERNEL={forzado} no es un backend conocido"),
             }
         }
 

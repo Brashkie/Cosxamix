@@ -13,6 +13,10 @@ it.
 > LoRA fine-tuning. Since 0.13.0: a Q8_0 attention cache, generation with an
 > n-gram draft that gives the same answers, and min-p sampling. In 0.14.0:
 > quantization with a damped Hessian (18% less KL) at less than half the CPU.
+> In 0.15.0: our own V12 format (12-bit codebooks, 3.125 bits per weight):
+> Qwen3-4B in 1,664 MB scores 69/75 and matches the official Q3_K_M in KL;
+> the kernel comes in seven bit-exact copies (Ada proved with SPARK), and
+> `num_cpus` and `tracing` are gone (63 crates).
 
 ## The documents
 
@@ -250,7 +254,7 @@ tokenizer doesn't raise an error: it produces nonsense.
 ## Building, testing and publishing
 
 ```bash
-cargo run --release --features zig,c                # text and images, with the Zig and C kernels: 72 crates
+cargo run --release --features zig,c                # text and images, with the Zig and C kernels: 63 crates
 ```
 
 The features: `zig` and `c` (kernels, they need Zig), `training` (training),
@@ -351,6 +355,18 @@ residual E8's KL on the 0.5B by 18% ([§62](DECISIONES.md)), and quantizing
 takes less than half the CPU at the same quality; the codebook search comes
 in seven copies —Rust, assembly, C, Zig, Fortran and Ada— that return the
 same indices ([§63](DECISIONES.md)).
+
+There is now an own format inside the engine: **two 12-bit codebooks**,
+3.125 bits per weight (GGUF type `V12`). Qwen3-4B in V12 weighs 1,664 MB,
+the same as today's 3B in Q3_K_M, and scores 69 of 75 on the large battery
+against the 3B's 59; against the 4B's official Q3_K_M, which weighs 16%
+more, it doesn't separate in answers (70) or in KL. The kernel comes in
+seven copies —reference, Rust, assembly, C, Zig, Fortran and Ada— that are
+bit-for-bit identical, and the Ada one is proved with SPARK. Speed is what's
+missing: it generates at 7.0 tok/s against 10.2. The processor counters
+show why: the kernel executes 61 instructions per 32 weights against
+Q3_K's 21; the cache barely matters. With the four-input kernel, prefill
+dropped from 3,265 to 2,466 ms ([§65-69](DECISIONES.md)).
 
 And **every new kernel is written in several languages and measured**, not
 only in Rust. In 0.13.0: Q5_0 and Q8_0 in Rust, C, assembly, Zig and Fortran

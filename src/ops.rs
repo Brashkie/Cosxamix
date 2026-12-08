@@ -1270,6 +1270,11 @@ pub fn matmul_auto(
     tipo: TipoGgml,
     dst: &mut [f32],
 ) -> Result<(), String> {
+    // Los diccionarios de 12 bits tienen su propio camino: los pesos van
+    // girados y la entrada se gira adentro (DECISIONES §66).
+    if tipo == TipoGgml::V12 {
+        return crate::v12::matmul((m, k, n), lhs, pesos, dst);
+    }
     // Los formatos SIN cuantizar —F32 y F16— no tienen nada que desempaquetar
     // y su unico camino posible es el de `f32`. Mandarlos al de enteros, que
     // es lo que pasaba, falla con "sin desempaquetado directo a i8": lo

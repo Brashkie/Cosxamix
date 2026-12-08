@@ -50,14 +50,31 @@ creer cuando dice que algo es nuevo:
 - fórmulas de sucesiones (Motzkin, desarreglos, Pell) demostradas para todo
   `n` con el método de Zeilberger.
 
+Y ya pasó de redescubrir a igualar los mejores resultados conocidos. En
+multiplicación de matrices llega a 26 productos en 2×4·4×4, 29 en 3×3·3×4,
+49 en 4×4·4×4, 38 en 3×4·4×4, 36 en 3×3·3×5 (con coeficientes enteros) y
+**93 en 5×5·5×5**. Esa última la logra en 87 s, buscando solo algoritmos con
+simetría cíclica. En 4×4·4×5 (62) y 4×5·5×5 (78) queda a uno y dos productos
+del récord. Cada algoritmo se comprueba con las ecuaciones de Brent en Rust y
+otra vez en Fortran. Completó una corrida autónoma de 24 h con 56 hallazgos,
+0 errores y 0 discrepancias contra su referencia en SPARK (169/169
+comprobaciones).
+
 **Qué puede darle a Cosxamix.** Cosxamix busca fórmulas para guardar pesos
 con menos bits (ROADMAP §12), y la §59 de [DECISIONES](DECISIONES.md) midió
 que lo que frena al formato más fiel, E8 residual, es su diccionario de 455
 KB, que no entra en la caché. Una idea para más adelante: que Bforthen busque
 reglas cortas `índice → punto` que se acerquen a E8 **sin tabla**, y que
-Cosxamix las mida con su kernel. Lo que Bforthen no puede hacer es encontrar
-una fórmula para los pesos mismos: después del giro de Hadamard son casi ruido
-gaussiano.
+Cosxamix las mida con su kernel. Para el formato de hoy, V12, la idea rinde
+menos: sus tablas caben en L2 y la §69 midió que sacarlas gana un 12% como
+mucho, porque lo que lo frena es la cadena de instrucciones de cada tramo. Lo
+que Bforthen no puede hacer es encontrar una fórmula para los pesos mismos:
+después del giro de Hadamard son casi ruido gaussiano.
+
+Los algoritmos de matrices tampoco sirven, por ahora. En el decode se
+multiplica una matriz por un vector, donde no hay productos que ahorrar. En
+el prefill sí hay matriz por matriz, pero lo caro no es multiplicar sino
+armar los puntos de los pesos, y un algoritmo tipo Strassen arma más.
 
 ## QCML
 

@@ -22,6 +22,7 @@ const blocks32 = @import("blocks32.zig");
 const viterbi = @import("viterbi.zig");
 const entropy = @import("entropy.zig");
 const codebook = @import("codebook.zig");
+const v12 = @import("v12.zig");
 
 pub fn exportar(comptime sufijo: []const u8) void {
     @export(&dot.cosxamix_dot_f32, .{ .name = "cosxamix_dot_f32" ++ sufijo });
@@ -33,6 +34,8 @@ pub fn exportar(comptime sufijo: []const u8) void {
     @export(&viterbi.cosxamix_viterbi_zig, .{ .name = "cosxamix_viterbi_zig" ++ sufijo });
     @export(&entropy.cosxamix_entropia_zig, .{ .name = "cosxamix_entropia_zig" ++ sufijo });
     @export(&codebook.cosxamix_dic_mejores_zig, .{ .name = "cosxamix_dic_mejores_zig" ++ sufijo });
+    @export(&v12.cosxamix_v12_fila_zig, .{ .name = "cosxamix_v12_fila_zig" ++ sufijo });
+    @export(&v12.cosxamix_v12_filas4_zig, .{ .name = "cosxamix_v12_filas4_zig" ++ sufijo });
     @export(&classify.cosxamix_clasificar, .{ .name = "cosxamix_clasificar" ++ sufijo });
     @export(&dot.cosxamix_noop, .{ .name = "cosxamix_noop" ++ sufijo });
     @export(&dot.cosxamix_silu_f32, .{ .name = "cosxamix_silu_f32" ++ sufijo });

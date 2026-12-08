@@ -475,9 +475,18 @@ impl Etapa<'_> {
     }
 
     fn grupo(&self, t: &[f32; 8], s: f32) -> [f32; 8] {
+        self.grupo_e_indice(t, s).0
+    }
+
+    /// El punto de `t` con escala `s` y su índice en el diccionario (0 en
+    /// E8). En un diccionario es lo mismo que `Diccionario::grupo`.
+    fn grupo_e_indice(&self, t: &[f32; 8], s: f32) -> ([f32; 8], u16) {
         match self {
-            Etapa::E8(bola) => grupo_e8_en(t, s, *bola),
-            Etapa::Dic(d) => d.grupo(t, s),
+            Etapa::E8(bola) => (grupo_e8_en(t, s, *bola), 0),
+            Etapa::Dic(d) => {
+                let i = d.indice(&t.map(|v| v / s));
+                (d.punto(i).map(|q| q * s), i as u16)
+            }
         }
     }
 }
@@ -571,7 +580,32 @@ pub fn cuantizar_con_hessiana(
     metrica: bool,
     etapas: &[Etapa],
 ) {
+    let mut codigos = vec![0u16; n * k / 8 * etapas.len()];
+    let mut escalas = vec![0f32; n * k / b * etapas.len()];
+    cuantizar_con_hessiana_y_codigos(w, n, k, m, b, metrica, etapas, &mut codigos, &mut escalas);
+}
+
+/// [`cuantizar_con_hessiana`], dejando además lo que se guarda en el archivo
+/// (DECISIONES §66): en `codigos`, por fila y por grupo, el índice de cada
+/// etapa en su diccionario (`E` seguidos por grupo, con `E` las etapas; 0 en
+/// las de E8, que no tienen); en `escalas`, por fila y por bloque, la escala
+/// de cada etapa. Los pesos que deja en `w` son exactamente los mismos.
+#[allow(clippy::too_many_arguments)]
+pub fn cuantizar_con_hessiana_y_codigos(
+    w: &mut [f32],
+    n: usize,
+    k: usize,
+    m: &[f32],
+    b: usize,
+    metrica: bool,
+    etapas: &[Etapa],
+    codigos: &mut [u16],
+    escalas: &mut [f32],
+) {
     assert!(matches!(etapas.len(), 1 | 2));
+    let ne = etapas.len();
+    assert_eq!(codigos.len(), n * k / 8 * ne);
+    assert_eq!(escalas.len(), n * k / b * ne);
     let segunda = etapas.get(1).copied();
     assert_eq!(w.len(), n * k);
     assert_eq!(m.len(), k * k);
@@ -599,7 +633,9 @@ pub fn cuantizar_con_hessiana(
             .zip(acc.par_chunks_mut(k))
             .zip(errores.par_chunks_mut(b))
             .zip(topes.par_iter())
-            .for_each(|(((fila, ac), err), tope)| {
+            .zip(codigos.par_chunks_mut(k / 8 * ne))
+            .zip(escalas.par_chunks_mut(k / b * ne))
+            .for_each(|(((((fila, ac), err), tope), cod), esc)| {
                 let tope = *tope;
                 let recortar = |c: f32| -> f32 {
                     if c.abs() > tope {
@@ -635,23 +671,30 @@ pub fn cuantizar_con_hessiana(
                     }
                     _ => 0.0,
                 };
-                let etapa = |t: &[f32; 8], s: f32, cual: usize, g: usize| -> [f32; 8] {
+                esc[s0 / b * ne] = s;
+                if ne == 2 {
+                    esc[s0 / b * ne + 1] = s2;
+                }
+                // El punto de una etapa, y su índice si es un diccionario.
+                let etapa = |t: &[f32; 8], s: f32, cual: usize, g: usize| -> ([f32; 8], u16) {
                     if s == 0.0 {
-                        [0.0; 8]
+                        ([0.0; 8], 0)
                     } else if metrica {
-                        metricas[g / 8].grupo_de(t, s, etapas[cual], cual)
+                        metricas[g / 8].grupo_e_indice(t, s, etapas[cual], cual)
                     } else {
-                        etapas[cual].grupo(t, s)
+                        etapas[cual].grupo_e_indice(t, s)
                     }
                 };
                 for g in (0..b).step_by(8).rev() {
                     let j = s0 + g;
                     let c = compensacion(&ac[j..j + 8], m, k, j);
                     let t: [f32; 8] = std::array::from_fn(|l| fila[j + l] + recortar(c[l]));
-                    let mut q = etapa(&t, s, 0, g);
+                    let (mut q, i1) = etapa(&t, s, 0, g);
+                    cod[j / 8 * ne] = i1;
                     if segunda.is_some() {
                         let t2: [f32; 8] = std::array::from_fn(|l| t[l] - q[l]);
-                        let q2 = etapa(&t2, s2, 1, g);
+                        let (q2, i2) = etapa(&t2, s2, 1, g);
+                        cod[j / 8 * ne + 1] = i2;
                         for l in 0..8 {
                             q[l] += q2[l];
                         }
@@ -781,13 +824,26 @@ impl Metrica {
     /// métrica. En un diccionario, el de menor `(t − c)·G·(t − c)`, exacto:
     /// el de mayor `c·(G·t) − c·G·c / 2`.
     pub fn grupo_de(&self, t: &[f32; 8], s: f32, etapa: Etapa, cual: usize) -> [f32; 8] {
+        self.grupo_e_indice(t, s, etapa, cual).0
+    }
+
+    /// [`Metrica::grupo_de`] y el índice del punto en el diccionario (0 en
+    /// E8).
+    pub fn grupo_e_indice(
+        &self,
+        t: &[f32; 8],
+        s: f32,
+        etapa: Etapa,
+        cual: usize,
+    ) -> ([f32; 8], u16) {
         match etapa {
-            Etapa::E8(bola) => self.grupo_en(t, s, bola),
+            Etapa::E8(bola) => (self.grupo_en(t, s, bola), 0),
             Etapa::Dic(d) => {
                 let tn = t.map(|v| v / s);
                 let y: [f32; 8] =
                     std::array::from_fn(|p| (0..8).map(|l| self.g[p][l] * tn[l]).sum());
-                d.punto(d.mejor(&y, &self.medios[cual])).map(|v| v * s)
+                let i = d.mejor(&y, &self.medios[cual]);
+                (d.punto(i).map(|v| v * s), i as u16)
             }
         }
     }

@@ -156,6 +156,7 @@ pub fn descuantizar(tipo: TipoGgml, bloques: &[u8], salida: &mut [f32]) -> Resul
         TipoGgml::Q4K => q4_k(bloques, salida, n_bloques),
         TipoGgml::Q5K => q5_k(bloques, salida, n_bloques),
         TipoGgml::Q6K => q6_k(bloques, salida, n_bloques),
+        TipoGgml::V12 => crate::v12::descuantizar(bloques, salida)?,
         otro => return Err(format!("{otro:?}: todavía no está implementado")),
     }
     Ok(())

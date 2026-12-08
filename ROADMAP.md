@@ -814,11 +814,40 @@ primero) **saca 11/15 como el F16 con 4,125 bits** (Q4_K, con 4,5: 10/15), y
 9/15 con 3,125 (Q3_K, con 3,44: 7/15). El kernel (§47), en enteros, lee
 a la mitad de velocidad que Q4_K: lo que cuesta es armar los puntos, no el
 diccionario. Lo siguiente: tablas por grupo, o usarlo donde el armado se reparte (prefill y decodificación especulativa).
-Los dos diccionarios de 12 bits (§59-60) sí leen a la velocidad de Q4_K, con
-algo más de KL; la §64 descartó que pierdan en las colas (dejan menos error
+Los dos diccionarios de 12 bits (§59-60) parecían leer a la velocidad de Q4_K
+(en el modelo entero no: §66), con algo más de KL; la §64 descartó que pierdan en las colas (dejan menos error
 que E8 también ahí) y ninguna forma nueva de entrenarlos los mejora. Antes de
 seguir ajustándolos hace falta una medida de calidad que distinga 0,02 de KL:
 más texto, varias calibraciones o la batería del 3B.
+Esa medida ya está (§65: 75 preguntas y la KL en 2.871 tokens con su margen),
+y con ella el Qwen3-4B en los diccionarios de 12 bits pesa lo del 3B de hoy,
+saca 66/75 contra 59/75 y se aparta del F16 menos que su Q3_K_M oficial.
+El formato empaquetado ya está en el motor (§66: tipo `V12`, kernel en siete
+copias que dan lo mismo bit a bit, la de Ada demostrada con SPARK). El 4B
+pesa 1.664 MB, saca 69/75 y en KL no se separa del Q3_K_M oficial, pero
+genera a 7,0 tok/s contra 10,2. El kernel de varias entradas ya está (§67):
+el prefill del 4B baja de 3.265 a 2.466 ms (el Q3_K_M, 1.051). Que las
+tablas quepan en L1 gana solo un 5-23%, así que el formato no cambia a
+puntos de 4 bits. La §68 probó variantes del kernel: `vpgatherdq` es 3,5
+veces más lento en esta CPU, y ni las tablas ni el decodificado de los
+índices explican por qué V12 gasta 4,5 ns por tramo de 32 pesos y Q3_K
+gasta 1,9. Los contadores del procesador, leídos con `wpr` (que viene con
+Windows), lo explicaron (§69): V12 ejecuta 61 instrucciones por tramo y
+Q3_K 21, ambos a unas 3 por ciclo. La caché, la frecuencia y los saltos
+pesan lo mismo en los dos. Pero bajar instrucciones no ganó (§70): con
+puntos y entrada en i16 hace menos y tarda lo mismo. Lo que gana un 14-17%
+es calcular **dos filas a la vez con la misma entrada**, porque las cadenas
+índice → tabla → cuenta de cada fila se solapan. **Lo siguiente: el decode
+de V12 a dos filas por llamada, en las siete copias**, medido con la máquina
+libre, en el kernel y en tok/s. Después queda entender por qué el prefill
+del modelo baja menos que el de las matrices.
+
+**Sin dependencias ajenas.** `num_cpus`, `tracing` y `tracing-subscriber` ya
+salieron. Faltan, en este orden: rayon (un pool de hilos propio),
+serde y serde_json (JSON propio), unicode-normalization (tablas NFC
+generadas de los datos de Unicode), memmap2 (`mmap` y `MapViewOfFile` a
+mano), y al final axum, tokio y tokio-stream (un servidor HTTP propio). Los
+de desarrollo (criterion y tokenizers) van después.
 
 ## Decidido y cerrado
 

@@ -162,6 +162,97 @@ pub fn memoria() -> Option<Memoria> {
     None
 }
 
+/// Los hilos que el sistema deja correr a la vez (los núcleos lógicos).
+pub fn nucleos_logicos() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// Los núcleos físicos: los dos hilos de un núcleo con SMT cuentan como uno.
+/// Donde no se sabe, los lógicos.
+pub fn nucleos_fisicos() -> usize {
+    fisicos().filter(|&n| n > 0).unwrap_or_else(nucleos_logicos)
+}
+
+#[cfg(windows)]
+fn fisicos() -> Option<usize> {
+    extern "system" {
+        fn GetLogicalProcessorInformationEx(relacion: u32, buf: *mut u8, largo: *mut u32) -> i32;
+    }
+    // RelationProcessorCore: una entrada por núcleo físico.
+    const NUCLEO: u32 = 0;
+    let mut largo = 0u32;
+    // SAFETY: con un búfer nulo solo devuelve el largo que hace falta.
+    unsafe { GetLogicalProcessorInformationEx(NUCLEO, std::ptr::null_mut(), &mut largo) };
+    if largo == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; largo as usize];
+    // SAFETY: un búfer del largo que pidió.
+    if unsafe { GetLogicalProcessorInformationEx(NUCLEO, buf.as_mut_ptr(), &mut largo) } == 0 {
+        return None;
+    }
+    // Cada entrada empieza con `Relationship: u32` y `Size: u32`.
+    let (mut i, mut n) = (0usize, 0usize);
+    while i + 8 <= largo as usize {
+        let tam = u32::from_le_bytes(buf[i + 4..i + 8].try_into().ok()?) as usize;
+        if tam == 0 {
+            break;
+        }
+        n += 1;
+        i += tam;
+    }
+    Some(n)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn fisicos() -> Option<usize> {
+    // Un núcleo es un par (paquete, núcleo) distinto.
+    let mut vistos = std::collections::HashSet::new();
+    for e in std::fs::read_dir("/sys/devices/system/cpu").ok()?.flatten() {
+        let nombre = e.file_name();
+        let nombre = nombre.to_str()?;
+        if !nombre.starts_with("cpu") || !nombre[3..].bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let leer = |f: &str| std::fs::read_to_string(e.path().join("topology").join(f)).ok();
+        if let (Some(p), Some(c)) = (leer("physical_package_id"), leer("core_id")) {
+            vistos.insert((p.trim().to_owned(), c.trim().to_owned()));
+        }
+    }
+    (!vistos.is_empty()).then_some(vistos.len())
+}
+
+#[cfg(target_os = "macos")]
+fn fisicos() -> Option<usize> {
+    extern "C" {
+        fn sysctlbyname(
+            nombre: *const std::ffi::c_char,
+            valor: *mut std::ffi::c_void,
+            largo: *mut usize,
+            nuevo: *mut std::ffi::c_void,
+            nuevo_largo: usize,
+        ) -> i32;
+    }
+    let mut v = 0i32;
+    let mut largo = std::mem::size_of::<i32>();
+    // SAFETY: un entero de 32 bits, como devuelve hw.physicalcpu.
+    let r = unsafe {
+        sysctlbyname(
+            c"hw.physicalcpu".as_ptr(),
+            (&mut v as *mut i32).cast(),
+            &mut largo,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (r == 0 && v > 0).then_some(v as usize)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "android", target_os = "macos")))]
+fn fisicos() -> Option<usize> {
+    None
+}
+
 /// `(ocupado, total)` acumulados desde el arranque, en la unidad que dé el
 /// sistema; solo sirven restados.
 #[cfg(windows)]
@@ -231,6 +322,13 @@ mod tests {
         };
         assert!(m.residente > 0 && m.residente <= m.residente_pico);
         assert!(m.privada > 0 && m.privada <= m.privada_pico);
+    }
+
+    #[test]
+    fn los_fisicos_no_pasan_de_los_logicos() {
+        let (f, l) = (nucleos_fisicos(), nucleos_logicos());
+        eprintln!("{f} físicos, {l} lógicos");
+        assert!(f >= 1 && f <= l, "{f} físicos, {l} lógicos");
     }
 
     #[test]

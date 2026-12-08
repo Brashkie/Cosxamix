@@ -6,6 +6,10 @@
 //! `kernels::scalar::dot` y a los demás, y eso no se puede hacer contra un
 //! binario.
 
+/// Los registros del servidor, sin `tracing`.
+#[macro_use]
+pub mod logging;
+
 pub mod engine;
 pub mod kernels;
 /// Si la máquina está libre antes de medir velocidades.
@@ -51,6 +55,10 @@ pub mod lattice;
 
 /// Diccionarios de 8 dimensiones como lista de puntos, armados o aprendidos.
 pub mod codebook;
+
+/// El formato de los dos diccionarios de 12 bits: 3,125 bits por peso, sus
+/// diccionarios dentro del archivo y su kernel.
+pub mod v12;
 
 /// Elegir el siguiente token: temperatura y top-p, sin candle.
 pub mod sampler;

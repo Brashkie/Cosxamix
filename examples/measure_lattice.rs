@@ -12,9 +12,14 @@
 //! Y el modelo entero, que es lo que decide:
 //!
 //!     measure_lattice -- simular origen-f16.gguf destino.gguf (e8|e8h|e8hs|e8hm|e8hsm|e8r3hsm|e8r4hsm|v12hs|v12hsm|q2k|q3k|q4k)
-//!     measure_lattice -- kl original.gguf otro.gguf [otro2.gguf ...]
+//!     measure_lattice -- kl original.gguf otro.gguf [otro2.gguf ...] [--largo]
 //!     measure_lattice -- conversar origen-f16.gguf modelos/corpus/chat.txt
 //!     measure_lattice -- mezclar base.gguf otro.gguf destino.gguf ffn_up [attn_v ...]
+//!     measure_lattice -- empaquetar origen-f16.gguf base.gguf destino.gguf
+//!
+//! `empaquetar` escribe el archivo de verdad en v12 (DECISIONES §66): las
+//! matrices de las capas como `v12hsm` pero guardadas en 3,125 bits, y lo
+//! demás copiado de `base` (el mismo modelo, p. ej. su Q3_K_M).
 //!
 //! `simular` escribe una copia en F16 donde cada matriz de las capas pasó por
 //! el esquema y volvió: el motor la corre tal cual, sin kernel nuevo, y se
@@ -302,6 +307,9 @@ struct Calibrador {
     /// La capa preparada, y los bytes en F16 de sus matrices.
     capa: Option<usize>,
     listos: HashMap<String, Vec<u8>>,
+    /// Con `empaquetar`, también los bytes en v12 de sus matrices (§66).
+    empaquetar: bool,
+    empaquetados: HashMap<String, Vec<u8>>,
     sumas: (f64, f64, usize),
     /// Lo que valía [`lattice::RECORTES`] después de la matriz anterior.
     recortes: usize,
@@ -341,6 +349,8 @@ impl Calibrador {
             doce,
             capa: None,
             listos: HashMap::new(),
+            empaquetar: false,
+            empaquetados: HashMap::new(),
             sumas: (0.0, 0.0, 0),
             recortes: 0,
             tiempos: [0.0; 5],
@@ -388,6 +398,7 @@ impl Calibrador {
     fn preparar(&mut self, i: usize, g: &Gguf, mapa: &Pesos) -> Result<(), String> {
         let factores = self.hessianas(i)?;
         self.listos.clear();
+        self.empaquetados.clear();
         for info in g.tensores.iter().filter(|t| entra(t)) {
             let Some((capa, entrada)) = capa_y_entrada(&info.nombre) else {
                 continue;
@@ -407,15 +418,34 @@ impl Calibrador {
             let mut con = girada.clone();
             if self.doce {
                 let (d1, d2) = cosxamix::codebook::par_12();
-                lattice::cuantizar_con_hessiana(
-                    &mut con,
-                    n,
-                    k,
-                    m,
-                    b,
-                    self.metrica,
-                    &[lattice::Etapa::Dic(d1), lattice::Etapa::Dic(d2)],
-                );
+                let etapas = [lattice::Etapa::Dic(d1), lattice::Etapa::Dic(d2)];
+                if self.empaquetar {
+                    if b != cosxamix::v12::PESOS_BLOQUE {
+                        return Err(format!(
+                            "{}: filas de {k}, v12 pide múltiplos de 256",
+                            info.nombre
+                        ));
+                    }
+                    let mut codigos = vec![0u16; n * k / 8 * 2];
+                    let mut escalas = vec![0f32; n * k / b * 2];
+                    lattice::cuantizar_con_hessiana_y_codigos(
+                        &mut con,
+                        n,
+                        k,
+                        m,
+                        b,
+                        self.metrica,
+                        &etapas,
+                        &mut codigos,
+                        &mut escalas,
+                    );
+                    self.empaquetados.insert(
+                        info.nombre.clone(),
+                        cosxamix::v12::empaquetar(&codigos, &escalas, n, k)?,
+                    );
+                } else {
+                    lattice::cuantizar_con_hessiana(&mut con, n, k, m, b, self.metrica, &etapas);
+                }
             } else {
                 lattice::e8_con_hessiana(&mut con, n, k, m, b, self.metrica, self.residuo);
             }
@@ -631,6 +661,107 @@ fn simular(origen: &Path, destino: &Path, esquema: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `empaquetar`: el archivo de verdad en v12 (DECISIONES §66). Las matrices
+/// de las capas salen de `origen` (F16) cuantizadas como `v12hsm` —con la
+/// Hessiana, en secuencia y en su métrica—, pero guardadas en v12, giradas, y
+/// no vueltas a F16; todo lo demás (embeddings, normas, metadatos) se copia
+/// tal cual de `base`, que tiene que ser el mismo modelo (el Q3_K_M oficial,
+/// para comparar parejo con él). Los dos diccionarios van como tensores.
+fn empaquetar(origen: &Path, base: &Path, destino: &Path) -> Result<(), String> {
+    let g = Gguf::abrir(origen)?;
+    let mapa = Pesos::abrir(&g, origen)?;
+    let gb = Gguf::abrir(base)?;
+    let mb = Pesos::abrir(&gb, base)?;
+    let tok = TokenizadorJson::para_modelo(origen, Path::new("modelos/tokenizer.json"))?;
+    let n = std::env::var("COSXAMIX_CALIBRACION")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8);
+    let trozos = calibracion(&tok, n)?;
+    println!(
+        "  calibración: {} trozos de 512 tokens ({} tokens)",
+        trozos.len(),
+        trozos.len() * 512
+    );
+    let mut c = Calibrador::nuevo(Modelo::abrir(origen)?, &trozos, true, true, None, true)?;
+    c.empaquetar = true;
+    let dic = cosxamix::v12::Diccionarios::del_par(cosxamix::codebook::par_12());
+
+    let mut e = Escritor::nuevo();
+    let mut claves: Vec<&String> = gb.metadatos.keys().collect();
+    claves.sort();
+    for clave in claves {
+        if clave != "general.alignment" {
+            e.meta(clave.clone(), gb.metadatos[clave].clone());
+        }
+    }
+    e.meta("cosxamix.cuantizado", Valor::Texto("v12hsm".into()));
+    // `COSXAMIX_SOLO_CAPAS=N` empaqueta solo las N primeras capas y copia las
+    // demás de la base: para probar la cadena entera en minutos.
+    let limite = std::env::var("COSXAMIX_SOLO_CAPAS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(usize::MAX);
+    let mut orden: Vec<&InfoTensor> = gb.tensores.iter().collect();
+    orden.sort_by_key(|t| capa_y_entrada(&t.nombre).map(|(c, _)| c));
+    for t in &orden {
+        let propia = g
+            .tensor(&t.nombre)
+            .ok_or_else(|| format!("{}: no está en el origen", t.nombre))?;
+        if propia.dims != t.dims {
+            return Err(format!(
+                "{}: el origen y la base tienen otra forma",
+                t.nombre
+            ));
+        }
+        let tipo = if entra(t) && capa_y_entrada(&t.nombre).is_some_and(|(c, _)| c < limite) {
+            TipoGgml::V12
+        } else {
+            t.tipo
+        };
+        e.tensor(Declaracion::nueva(t.nombre.clone(), &t.dims, tipo));
+    }
+    for nombre in cosxamix::v12::NOMBRES {
+        e.tensor(Declaracion::nueva(
+            nombre,
+            &[8, cosxamix::v12::PUNTOS as u64],
+            TipoGgml::F32,
+        ));
+    }
+    let inicio = Instant::now();
+    let mut hechas = 0;
+    let total = e.escribir(destino, |d, w| {
+        if let Some(i) = cosxamix::v12::NOMBRES.iter().position(|x| *x == d.nombre) {
+            return w.write_all(&dic.bytes_f32(i)).map_err(|x| x.to_string());
+        }
+        if d.tipo != TipoGgml::V12 {
+            let info = gb.tensor(&d.nombre).ok_or("se perdió un tensor")?;
+            return w.write_all(mb.de(info)?).map_err(|x| x.to_string());
+        }
+        let (capa, _) = capa_y_entrada(&d.nombre).ok_or("matriz sin capa")?;
+        if c.capa != Some(capa) {
+            c.preparar(capa, &g, &mapa)?;
+        }
+        let bytes = c
+            .empaquetados
+            .remove(&d.nombre)
+            .ok_or("matriz sin empaquetar")?;
+        hechas += 1;
+        w.write_all(&bytes).map_err(|x| x.to_string())
+    })?;
+    println!(
+        "  media del error de la salida: {:.5}",
+        c.sumas.1 / c.sumas.2 as f64
+    );
+    println!(
+        "  {hechas} matrices en v12 en {:.0} s; {} en {} MB",
+        inicio.elapsed().as_secs_f64(),
+        destino.display(),
+        total / 1_048_576
+    );
+    Ok(())
+}
+
 /// `mezclar`: `base` con las matrices que contienen alguno de `trozos`
 /// sacadas de `otro`.
 fn mezclar(base: &Path, otro: &Path, destino: &Path, trozos: &[String]) -> Result<(), String> {
@@ -679,15 +810,34 @@ const TEXTO_KL: &str = "La fotosíntesis es el proceso por el cual las plantas \
     lo convierte a un formato animado y por último se lo envía como sticker.";
 
 /// `kl`: la divergencia KL media de `otro` contra `original`, token por token.
+///
+/// Con `--largo` (DECISIONES §65) mide en los seis huecos que deja la
+/// calibración en el Quijote y no en uno solo: unos 2700 tokens en vez de 450,
+/// porque con 602 la KL tenía un ruido de ±0,03 (§62) y no separaba formatos.
+/// Al final da, para cada par de modelos, la diferencia de KL sobre los mismos
+/// tokens con su margen: comparar sobre los mismos tokens quita el ruido que
+/// comparten, que es casi todo.
 fn kl(original: &Path, otros: &[String]) -> Result<(), String> {
+    let largo = otros.iter().any(|a| a == "--largo");
+    let otros: Vec<&String> = otros.iter().filter(|a| *a != "--largo").collect();
     let tok = TokenizadorJson::para_modelo(original, Path::new("modelos/tokenizer.json"))?;
-    let textos = [
-        ("fotosíntesis y stickers", tok.codificar(TEXTO_KL)),
-        (
-            "Quijote fuera de la calibración",
+    let mut textos = vec![(
+        "fotosíntesis y stickers".to_string(),
+        tok.codificar(TEXTO_KL),
+    )];
+    if largo {
+        for i in 0..TRAMOS_CALIBRACION {
+            textos.push((
+                format!("Quijote, hueco {} de {TRAMOS_CALIBRACION}", i + 1),
+                tok.codificar(&texto_entre(2 * i + 1, 2 * TRAMOS_CALIBRACION)?),
+            ));
+        }
+    } else {
+        textos.push((
+            "Quijote fuera de la calibración".to_string(),
             tok.codificar(&texto_aparte()?),
-        ),
-    ];
+        ));
+    }
     // De a un modelo por vez: con el original y el otro abiertos a la par, un
     // 3B en F16 son 13,6 GB que no entran en 16 GB de RAM, y cada token
     // vuelve a leer los dos del disco. El original va una sola vez y sus
@@ -699,33 +849,84 @@ fn kl(original: &Path, otros: &[String]) -> Result<(), String> {
             .map(|(_, ids)| log_probabilidades(&a, ids))
             .collect::<Result<_, _>>()?
     };
+    // La KL de cada token, por modelo, en el mismo orden para todos.
+    let mut por_token: Vec<(String, Vec<f64>)> = Vec::new();
     for otro in otros {
-        let b = Modelo::abrir(Path::new(otro))?;
-        println!(
-            "  {}:",
-            Path::new(otro).file_name().unwrap().to_string_lossy()
-        );
-        let (mut suma, mut total) = (0f64, 0usize);
+        let b = Modelo::abrir(Path::new(otro.as_str()))?;
+        let nombre_b = Path::new(otro.as_str())
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        println!("  {nombre_b}:");
+        let mut todos = Vec::new();
         for ((nombre, ids), la) in textos.iter().zip(&referencia) {
             let lb = log_probabilidades(&b, ids)?;
-            let kl = kl_de(la, &lb, nombre);
-            suma += kl * ids.len() as f64;
-            total += ids.len();
+            todos.extend(kl_de(la, &lb, nombre));
         }
+        let (media, margen) = media_y_margen(&todos);
         println!(
-            "    las dos: KL media {:.4} en {total} tokens",
-            suma / total as f64
+            "    todo: KL media {media:.4} ± {margen:.4} en {} tokens",
+            todos.len()
         );
+        por_token.push((nombre_b, todos));
+    }
+    if por_token.len() > 1 {
+        println!(
+            "\n  diferencias sobre los mismos tokens (fila menos columna, ± 2 errores estándar):"
+        );
+        for (i, (na, a)) in por_token.iter().enumerate() {
+            for (nb, b) in &por_token[i + 1..] {
+                let d: Vec<f64> = a.iter().zip(b).map(|(x, y)| x - y).collect();
+                let (media, margen) = media_y_margen(&d);
+                let veredicto = if media.abs() > margen {
+                    "distinta"
+                } else {
+                    "dentro del ruido"
+                };
+                println!("    {na} − {nb}: {media:+.4} ± {margen:.4} ({veredicto})");
+            }
+        }
     }
     Ok(())
 }
 
+/// Media y dos errores estándar. Los tokens vecinos se parecen (un pasaje
+/// difícil lo es para varios tokens seguidos), así que el error sale de las
+/// medias de bloques de 64 y no de los tokens sueltos, que lo subestimarían.
+fn media_y_margen(v: &[f64]) -> (f64, f64) {
+    let media = v.iter().sum::<f64>() / v.len() as f64;
+    let bloques: Vec<f64> = v
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .map(|b| b.iter().sum::<f64>() / 64.0)
+        .collect();
+    if bloques.len() < 2 {
+        return (media, f64::NAN);
+    }
+    let m = bloques.iter().sum::<f64>() / bloques.len() as f64;
+    let var = bloques.iter().map(|b| (b - m).powi(2)).sum::<f64>() / (bloques.len() - 1) as f64;
+    (media, 2.0 * (var / bloques.len() as f64).sqrt())
+}
+
+/// Cuántos tramos del Quijote toma la calibración por defecto (8 trozos con
+/// `COSXAMIX_CHAT`, así que `(trozos / 2).max(6)` da 6): ver `calibracion`.
+const TRAMOS_CALIBRACION: usize = 6;
+
 /// Un tramo del Quijote que la calibración no toca: entre sus tramos, que
 /// empiezan en `desde + (hasta − desde)·i/tramos` y miden 4000 caracteres.
 fn texto_aparte() -> Result<String, String> {
+    texto_entre(1, 12)
+}
+
+/// 1500 caracteres del Quijote desde `desde + (hasta − desde)·k/n`. Con
+/// `k/n = (2i+1)/12` cae en el medio del hueco i entre dos tramos de la
+/// calibración, a unos 170 000 caracteres de cada uno.
+fn texto_entre(k: usize, n: usize) -> Result<String, String> {
     let q = std::fs::read_to_string("modelos/corpus/quijote.txt").map_err(|e| e.to_string())?;
     let (desde, hasta) = (40_000, q.len() - 60_000);
-    let mut a = desde + (hasta - desde) / 12;
+    let mut a = desde + (hasta - desde) * k / n;
     while !q.is_char_boundary(a) {
         a += 1;
     }
@@ -750,24 +951,26 @@ fn log_probabilidades(m: &Modelo, ids: &[u32]) -> Result<Vec<Vec<f32>>, String> 
         .collect()
 }
 
-fn kl_de(la: &[Vec<f32>], lb: &[Vec<f32>], nombre: &str) -> f64 {
-    let (mut suma, mut iguales) = (0f64, 0usize);
+fn kl_de(la: &[Vec<f32>], lb: &[Vec<f32>], nombre: &str) -> Vec<f64> {
+    let mut iguales = 0usize;
     let arg = |l: &[f32]| (0..l.len()).max_by(|i, j| l[*i].total_cmp(&l[*j])).unwrap();
+    let mut cada = Vec::with_capacity(la.len());
     for (p, q) in la.iter().zip(lb) {
-        suma += p
-            .iter()
-            .zip(q)
-            .map(|(p, q)| (*p as f64).exp() * (*p as f64 - *q as f64))
-            .sum::<f64>();
+        cada.push(
+            p.iter()
+                .zip(q)
+                .map(|(p, q)| (*p as f64).exp() * (*p as f64 - *q as f64))
+                .sum::<f64>(),
+        );
         iguales += usize::from(arg(p) == arg(q));
     }
-    let kl = suma / la.len() as f64;
+    let kl = cada.iter().sum::<f64>() / la.len() as f64;
     println!(
         "    {nombre}: KL media {kl:.4} en {} tokens; el siguiente token más probable coincide en el {:.0}%",
         la.len(),
         iguales as f64 * 100.0 / la.len() as f64
     );
-    kl
+    cada
 }
 
 /// Error relativo de un k-quant: cuantizar, descuantizar y comparar.
@@ -806,6 +1009,9 @@ fn main() -> Result<(), String> {
             return simular(Path::new(&a[1]), Path::new(&a[2]), &a[3]);
         }
         Some("kl") if a.len() >= 3 => return kl(Path::new(&a[1]), &a[2..]),
+        Some("empaquetar") if a.len() == 4 => {
+            return empaquetar(Path::new(&a[1]), Path::new(&a[2]), Path::new(&a[3]));
+        }
         Some("mezclar") if a.len() >= 5 => {
             return mezclar(
                 Path::new(&a[1]),

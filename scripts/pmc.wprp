@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-License-Identifier: GPL-3.0-or-later
+  Contadores del procesador para scripts/measure_pmc.ps1 (DECISIONES §68):
+  instrucciones, ciclos del nucleo y ciclos de referencia con los contadores
+  fijos, y fallos de la ultima cache y saltos mal predichos con dos de los
+  generales. Cada contador deja un evento PmcInterrupt cada "Interval"
+  sucesos; contando eventos por fuente salen los totales.
+-->
+<WindowsPerformanceRecorder Version="1.0" Author="Cosxamix">
+  <Profiles>
+    <SystemCollector Id="Cosxamix_Colector" Name="NT Kernel Logger">
+      <BufferSize Value="1024"/>
+      <Buffers Value="256"/>
+    </SystemCollector>
+
+    <SystemProvider Id="Cosxamix_Proveedor">
+      <Keywords>
+        <Keyword Value="ProcessThread"/>
+        <Keyword Value="Loader"/>
+        <Keyword Value="PmcProfile"/>
+      </Keywords>
+    </SystemProvider>
+
+    <HardwareCounter Id="Cosxamix_Contadores" Strict="true">
+      <SampledCounters>
+        <SampledCounter Value="InstructionsRetiredFixed" Interval="1000000"/>
+        <SampledCounter Value="UnhaltedCoreCyclesFixed" Interval="1000000"/>
+        <SampledCounter Value="UnhaltedReferenceCyclesFixed" Interval="1000000"/>
+        <SampledCounter Value="LLCMisses" Interval="10000"/>
+        <SampledCounter Value="BranchMispredictions" Interval="10000"/>
+      </SampledCounters>
+    </HardwareCounter>
+
+    <Profile Id="Pmc.Verbose.File" Name="Pmc" Description="Contadores del procesador para Cosxamix" LoggingMode="File" DetailLevel="Verbose">
+      <Collectors>
+        <SystemCollectorId Value="Cosxamix_Colector">
+          <SystemProviderId Value="Cosxamix_Proveedor"/>
+          <HardwareCounterId Value="Cosxamix_Contadores"/>
+        </SystemCollectorId>
+      </Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>

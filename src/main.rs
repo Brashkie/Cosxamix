@@ -223,9 +223,11 @@ async fn chat(
     };
 
     let ms = t0.elapsed().as_millis();
-    tracing::info!(
-        modelo = %modelo, ms, caliente = r.estaba_caliente,
-        tokens = r.tokens_generados, cacheados = r.tokens_cacheados, "generado"
+    cosxamix::info!(
+        "generado modelo={modelo} ms={ms} caliente={} tokens={} cacheados={}",
+        r.estaba_caliente,
+        r.tokens_generados,
+        r.tokens_cacheados
     );
 
     Ok(axum::response::IntoResponse::into_response(Json(
@@ -287,12 +289,14 @@ fn transmitir(
             tx.blocking_send(Some(trozo.to_string())).is_ok()
         };
         match motor.generar_en_partes(&peticion, &mut emitir) {
-            Ok(r) => tracing::info!(
-                modelo = %modelo_log, ms = t0.elapsed().as_millis(),
-                caliente = r.estaba_caliente, tokens = r.tokens_generados,
-                cacheados = r.tokens_cacheados, "generado (transmitido)"
+            Ok(r) => cosxamix::info!(
+                "generado (transmitido) modelo={modelo_log} ms={} caliente={} tokens={} cacheados={}",
+                t0.elapsed().as_millis(),
+                r.estaba_caliente,
+                r.tokens_generados,
+                r.tokens_cacheados
             ),
-            Err(err) => tracing::warn!(modelo = %modelo_log, error = %err, "fallo al transmitir"),
+            Err(err) => cosxamix::aviso!("fallo al transmitir modelo={modelo_log} error={err}"),
         }
         // `None` marca el final para que el flujo cierre con `[DONE]`.
         let _ = tx.blocking_send(None);
@@ -375,7 +379,7 @@ mod imagenes {
                 .map_err(|_| "el generador quedó envenenado".to_string())?;
             let t0 = Instant::now();
             if g.is_none() {
-                tracing::info!("imágenes: cargando SD-Turbo");
+                cosxamix::info!("imágenes: cargando SD-Turbo");
                 *g = Some((Generador::abrir(&self.dir)?, Instant::now()));
             }
             let cargar = t0.elapsed().as_secs_f64();
@@ -391,7 +395,7 @@ mod imagenes {
             if let Ok(mut g) = self.cargado.try_lock() {
                 if g.as_ref().is_some_and(|(_, u)| u.elapsed() >= inactivo) {
                     *g = None;
-                    tracing::info!("imágenes: SD-Turbo liberado por inactividad");
+                    cosxamix::info!("imágenes: SD-Turbo liberado por inactividad");
                 }
             }
         }
@@ -429,11 +433,9 @@ async fn imagen(State(e): State<Estado>, Json(p): Json<PedidoImagen>) -> axum::r
     let servicio = e.imagenes.clone();
     match tokio::task::spawn_blocking(move || servicio.generar(&prompt, semilla, lado)).await {
         Ok(Ok((png, cargar, generar))) => {
-            tracing::info!(
-                cargar_s = cargar,
-                generar_s = generar,
-                bytes = png.len(),
-                "imagen generada"
+            cosxamix::info!(
+                "imagen generada cargar_s={cargar} generar_s={generar} bytes={}",
+                png.len()
             );
             (
                 [
@@ -504,10 +506,9 @@ fn elegir_motor() -> (Arc<dyn Motor>, bool) {
     // devolver `ModeloDesconocido` con el archivo ahí al lado.
     match GestorModelos::descubrir(&dir, presupuesto) {
         Ok(g) => {
-            tracing::info!(
-                modelos = g.modelos().len(),
-                presupuesto_mb = presupuesto,
-                "catalogo listo"
+            cosxamix::info!(
+                "catalogo listo modelos={} presupuesto_mb={presupuesto}",
+                g.modelos().len()
             );
             // Precalentar al arrancar es la razón de ser de Cosxamix: el usuario
             // no debe pagar los ~2 s de carga en su primera pregunta.
@@ -519,19 +520,19 @@ fn elegir_motor() -> (Arc<dyn Motor>, bool) {
                 nombre
             } else {
                 let otro = g.por_defecto().unwrap_or_default().to_string();
-                tracing::warn!(pedido = %nombre, uso = %otro, "COSXAMIX_GGUF no está en el catálogo");
+                cosxamix::aviso!("COSXAMIX_GGUF no está en el catálogo pedido={nombre} uso={otro}");
                 otro
             };
-            tracing::info!("cargando {elegido}...");
+            cosxamix::info!("cargando {elegido}...");
             let t0 = std::time::Instant::now();
             match g.precalentar(&elegido) {
-                Ok(()) => tracing::info!(ms = t0.elapsed().as_millis(), "modelo caliente"),
-                Err(e) => tracing::warn!("no pude precalentar: {e}"),
+                Ok(()) => cosxamix::info!("modelo caliente ms={}", t0.elapsed().as_millis()),
+                Err(e) => cosxamix::aviso!("no pude precalentar: {e}"),
             }
             (Arc::new(g), false)
         }
         Err(e) => {
-            tracing::warn!("sin modelos ({e}) — arranco con el motor de prueba");
+            cosxamix::aviso!("sin modelos ({e}) — arranco con el motor de prueba");
             (Arc::new(MotorDemo::nuevo("cosxamix-demo")), true)
         }
     }
@@ -555,54 +556,28 @@ fn elegir_motor() -> (Arc<dyn Motor>, bool) {
 /// `RAYON_NUM_THREADS` sigue mandando: si alguien lo fija, se respeta.
 fn configurar_hilos() {
     if std::env::var_os("RAYON_NUM_THREADS").is_some() {
-        tracing::info!("hilos: los que fije RAYON_NUM_THREADS");
+        cosxamix::info!("hilos: los que fije RAYON_NUM_THREADS");
         return;
     }
 
-    let fisicos = num_cpus::get_physical().max(1);
+    let fisicos = cosxamix::machine_load::nucleos_fisicos();
     match rayon::ThreadPoolBuilder::new()
         .num_threads(fisicos)
         .build_global()
     {
-        Ok(()) => tracing::info!(
-            hilos = fisicos,
-            logicos = num_cpus::get(),
-            "pool de calculo"
+        Ok(()) => cosxamix::info!(
+            "pool de calculo hilos={fisicos} logicos={}",
+            cosxamix::machine_load::nucleos_logicos()
         ),
         // Si ya estaba construido no es un error que valga la pena: se sigue
         // con el que haya.
-        Err(e) => tracing::warn!("no pude fijar los hilos ({e}); sigo con el pool por defecto"),
+        Err(e) => cosxamix::aviso!("no pude fijar los hilos ({e}); sigo con el pool por defecto"),
     }
-}
-
-/// El nivel de los registros, de `RUST_LOG`: `error`, `warn`, `info` (el de
-/// siempre), `debug` o `trace`. Con la forma de `env-filter`
-/// (`cosxamix=debug,axum=warn`) se toma el nivel más detallado que aparezca:
-/// alcanza para este binario, que registra desde un solo crate, y ahorra el
-/// motor de expresiones regulares que `env-filter` arrastraba.
-fn nivel_de_registro() -> tracing::Level {
-    use tracing::Level;
-    let Ok(v) = std::env::var("RUST_LOG") else {
-        return Level::INFO;
-    };
-    v.split([',', '='])
-        .filter_map(|p| match p.trim().to_ascii_lowercase().as_str() {
-            "error" => Some(Level::ERROR),
-            "warn" => Some(Level::WARN),
-            "info" => Some(Level::INFO),
-            "debug" => Some(Level::DEBUG),
-            "trace" => Some(Level::TRACE),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(Level::INFO)
 }
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_max_level(nivel_de_registro())
-        .init();
+    cosxamix::logging::iniciar(cosxamix::logging::nivel_de_entorno());
 
     // El motor real si esta compilado Y el modelo esta en su sitio; el de
     // prueba si no. Nunca se cae por falta de modelo: con el demo el contrato
@@ -626,7 +601,7 @@ async fn main() {
             }
         });
         if s.disponible() {
-            tracing::info!(
+            cosxamix::info!(
                 "imágenes: SD-Turbo disponible en /api/image (se carga al primer pedido)"
             );
         }
@@ -650,19 +625,19 @@ async fn main() {
         .await
         .unwrap_or_else(|e| panic!("no pude escuchar en {dir}: {e}"));
 
-    tracing::info!(
-        kernel = %kernels::elegido(),
-        disponibles = ?kernels::disponibles(),
-        "backend de kernels",
+    cosxamix::info!(
+        "backend de kernels kernel={} disponibles={:?}",
+        kernels::elegido(),
+        kernels::disponibles()
     );
     #[cfg(feature = "zig")]
-    tracing::info!(copia = kernels::zig::copia(), "kernels de Zig");
-    tracing::info!("cosxamix escuchando en http://{dir}");
+    cosxamix::info!("kernels de Zig copia={}", kernels::zig::copia());
+    cosxamix::info!("cosxamix escuchando en http://{dir}");
     // El aviso tiene que depender del motor que de verdad se cargó, no de una
     // constante: decía "motor de prueba" con el modelo real cargado, que es
     // justo el tipo de log que hace perder una tarde.
     if estado_demo {
-        tracing::warn!("motor de prueba: devuelve texto fijo, no hay inferencia real");
+        cosxamix::aviso!("motor de prueba: devuelve texto fijo, no hay inferencia real");
     }
 
     axum::serve(l, app).await.unwrap();

@@ -1,6 +1,6 @@
 [package]
 name = "cosxamix"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2021"
 description = "Runtime de IA que sirve modelos de lenguaje por HTTP, compatible con el dialecto de Ollama"
 license     = "GPL-3.0-or-later"
@@ -24,11 +24,6 @@ tokio              = { version = "1", features = ["rt-multi-thread", "macros", "
 tokio-stream       = "0.1"
 serde              = { version = "1", features = ["derive"] }
 serde_json         = "1"
-tracing            = "0.1"
-# Sin `env-filter`: traia el motor de expresiones regulares entero (regex,
-# regex-automata, regex-syntax, matchers) para leer RUST_LOG. El nivel se lee
-# a mano en main.rs.
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi", "std"] }
 
 # Mapear el archivo de pesos en memoria virtual en vez de copiarlo al monticulo.
 # Un crate de 0 dependencias que envuelve `mmap` de POSIX y
@@ -37,12 +32,11 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 memmap2            = "0.9"
 
 # El motor propio reparte su trabajo en hilos. El pool de rayon se configura a
-# mano al arrancar y num_cpus es lo unico que distingue nucleos fisicos de
-# logicos — available_parallelism() devuelve 12 en un i5-10400 que tiene 6.
+# mano al arrancar con los nucleos fisicos, que cuenta machine_load (antes lo
+# hacia num_cpus; available_parallelism() devuelve 12 en un i5-10400 que tiene 6).
 # Hasta la 0.10.0 tambien estaba candle (155 crates); desde la 0.11.0 el motor,
 # las imagenes y el entrenamiento son propios y no hay candle en ninguna parte.
 rayon               = "1"
-num_cpus            = "1"
 
 # NFC, que es lo que un `tokenizer.json` pide antes de tokenizar. Sin
 # dependencias salvo tinyvec, y ya llegaba de rebote por `tokenizers` en otra

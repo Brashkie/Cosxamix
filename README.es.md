@@ -12,7 +12,11 @@ dialecto que Ollama para poder reemplazarlo sin tocar a quien lo llama.
 > uso, y ajuste fino con LoRA. Desde la 0.13.0: caché de atención en Q8_0,
 > generación con un borrador de n-gramas que da las mismas respuestas, y
 > muestreo con min-p. En la 0.14.0: la cuantización con la Hessiana
-> amortiguada (18% menos KL) y con menos de la mitad de la CPU.
+> amortiguada (18% menos KL) y con menos de la mitad de la CPU. En la
+> 0.15.0: el formato propio V12 (diccionarios de 12 bits, 3,125 bits por
+> peso): el Qwen3-4B en 1.664 MB saca 69/75 y en KL iguala al Q3_K_M
+> oficial; el kernel tiene siete copias iguales bit a bit (la de Ada
+> demostrada con SPARK), y salieron `num_cpus` y `tracing` (63 crates).
 
 ## Los documentos
 
@@ -246,7 +250,7 @@ equivocado no da error: da texto sin sentido.
 ## Compilar, probar y publicar
 
 ```bash
-cargo run --release --features zig,c                # texto e imágenes, con los kernels de Zig y C: 72 crates
+cargo run --release --features zig,c                # texto e imágenes, con los kernels de Zig y C: 63 crates
 ```
 
 Las features: `zig` y `c` (kernels, piden Zig), `training` (entrenar),
@@ -347,6 +351,18 @@ residual un 18% la KL en el 0,5B ([§62](DECISIONES.md)), y cuantizar usa
 menos de la mitad de la CPU con la misma calidad; la búsqueda en diccionario
 está en siete copias —Rust, ensamblador, C, Zig, Fortran y Ada— que dan los
 mismos índices ([§63](DECISIONES.md)).
+
+Ya hay un formato propio dentro del motor: **dos diccionarios de 12 bits**,
+3,125 bits por peso (tipo GGUF `V12`). El Qwen3-4B en V12 pesa 1.664 MB, lo
+mismo que el 3B de hoy en Q3_K_M, y saca 69 de 75 en la batería grande
+contra 59 del 3B; frente al Q3_K_M oficial del 4B, que pesa un 16% más, no
+se separa ni en aciertos (70) ni en KL. El kernel está en siete copias
+—referencia, Rust, ensamblador, C, Zig, Fortran y Ada— que dan lo mismo bit
+a bit, y la de Ada está demostrada con SPARK. Falta la velocidad: genera a
+7,0 tok/s contra 10,2. Los contadores del procesador muestran por qué: el
+kernel ejecuta 61 instrucciones por cada 32 pesos contra 21 de Q3_K; la
+caché casi no pesa. Con el kernel de cuatro entradas, el prefill bajó de
+3.265 a 2.466 ms ([§65-69](DECISIONES.md)).
 
 Y **cada kernel nuevo se escribe en varios lenguajes y se mide**, no solo en
 Rust. En la 0.13.0: Q5_0 y Q8_0 en Rust, C, ensamblador, Zig y Fortran —C iba

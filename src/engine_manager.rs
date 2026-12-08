@@ -140,7 +140,7 @@ impl GestorModelos {
                 crate::tokenizer_json::TokenizadorJson::gguf_lo_trae(&ruta).then(|| ruta.clone())
             });
             let Some(tok) = tok else {
-                tracing::warn!(modelo = %nombre, "sin tokenizador, se omite");
+                crate::aviso!("sin tokenizador, se omite modelo={nombre}");
                 continue;
             };
             let bytes = item.metadata().map(|m| m.len()).unwrap_or(0);
@@ -149,15 +149,14 @@ impl GestorModelos {
                 MotorPropio::nuevo(&nombre, &ruta, &tok).map(|m| Arc::new(m) as _);
             match motor {
                 Ok(m) => {
-                    tracing::info!(
-                        modelo = %nombre,
-                        mb = bytes / 1_048_576,
-                        tokenizador = %tok.file_name().unwrap_or_default().to_string_lossy(),
-                        "modelo registrado"
+                    crate::info!(
+                        "modelo registrado modelo={nombre} mb={} tokenizador={}",
+                        bytes / 1_048_576,
+                        tok.file_name().unwrap_or_default().to_string_lossy()
                     );
                     entradas.insert(nombre, Entrada { motor: m, bytes });
                 }
-                Err(e) => tracing::warn!(modelo = %nombre, error = %e, "no se pudo registrar"),
+                Err(e) => crate::aviso!("no se pudo registrar modelo={nombre} error={e}"),
             }
         }
 
@@ -228,16 +227,15 @@ impl GestorModelos {
                 // No queda nada que desalojar. Se carga igual: negarse sería
                 // peor que pasarse del presupuesto, que es una guía y no un
                 // límite del sistema operativo.
-                tracing::warn!(
-                    modelo = %nombre,
-                    mb = entrada.bytes / 1_048_576,
-                    presupuesto_mb = self.presupuesto / 1_048_576,
-                    "no entra en el presupuesto y no hay a quien desalojar"
+                crate::aviso!(
+                    "no entra en el presupuesto y no hay a quien desalojar modelo={nombre} mb={} presupuesto_mb={}",
+                    entrada.bytes / 1_048_576,
+                    self.presupuesto / 1_048_576
                 );
                 break;
             };
             if let Some(e) = self.entradas.get(&victima) {
-                tracing::info!(modelo = %victima, mb = e.bytes / 1_048_576, "desalojado");
+                crate::info!("desalojado modelo={victima} mb={}", e.bytes / 1_048_576);
                 e.motor.descargar();
             }
         }
